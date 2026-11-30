@@ -50,11 +50,11 @@ Assert-True "Default box.json parses and validates cleanly" ($baseCfg.distroName
 Assert-True "Default installDir matches distroName" ($baseCfg.installDir -eq '%LOCALAPPDATA%\WSL\wsl-agent-sandbox')
 Assert-True "Default sharedFolders is empty (deny-all)" (@($baseCfg.sharedFolders).Count -eq 0)
 Assert-True "Default agentUser UID is in high isolated range (26040)" ($baseCfg.agentUser.uid -eq 26040)
-Assert-True "Default box.json enables GitHub, Azure, Azure DevOps, and Jira CLIs" (
-    [bool]$baseCfg.packages.installGithubCli -and
-    [bool]$baseCfg.packages.installAzureCli -and
-    [bool]$baseCfg.packages.installAzureDevopsCli -and
-    [bool]$baseCfg.packages.installJiraCli
+Assert-True "Default box.json disables extra install flags by default" (
+    -not [bool]$baseCfg.packages.installGithubCli -and
+    -not [bool]$baseCfg.packages.installAzureCli -and
+    -not [bool]$baseCfg.packages.installAzureDevopsCli -and
+    -not [bool]$baseCfg.packages.installJiraCli
 )
 
 # Reject root user
@@ -212,7 +212,7 @@ try {
             )
         }
         packages = @{
-            installKubectl = $false
+            installKubectl = $true
         }
     }
     [System.IO.File]::WriteAllText($localFile, ($overrideObj | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
@@ -220,7 +220,7 @@ try {
     $mergedCfg = Read-BoxConfig -ConfigPath $baseFile
     Assert-True "box.local.json overrides array (sharedFolders)" (@($mergedCfg.sharedFolders).Count -eq 1 -and $mergedCfg.sharedFolders[0].name -eq 'work')
     Assert-True "box.local.json deep-merges nested object while preserving sibling keys (network.blockHostAndLan)" ([bool]$mergedCfg.network.blockHostAndLan -and @($mergedCfg.network.allowedHostPorts).Count -eq 1 -and $mergedCfg.network.allowedHostPorts[0].port -eq 8080)
-    Assert-True "box.local.json overrides nested boolean while preserving other package flags" (-not [bool]$mergedCfg.packages.installKubectl -and [bool]$mergedCfg.packages.installNodeLts)
+    Assert-True "box.local.json overrides nested boolean while preserving other package flags" ([bool]$mergedCfg.packages.installKubectl -and -not [bool]$mergedCfg.packages.installNodeLts)
     Assert-True "Get-BoxLocalOverridePath detects adjacent box.local.json" ((Get-BoxLocalOverridePath -ConfigPath $baseFile) -eq $localFile)
 
     [System.IO.File]::WriteAllText($localFile, (@{ agentUser = @{ uid = 1000 } } | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
@@ -229,9 +229,9 @@ try {
     } 'between 10000 and 60000'
 
     # Finding 1: Hashtable input to Merge-BoxConfigObject must not leak .Keys/.Values/.Count
-    $htMerged = Merge-BoxConfigObject -Base $baseCfg -Override @{ packages = @{ installKubectl = $false }; customSection = @{ enabled = $true } }
+    $htMerged = Merge-BoxConfigObject -Base $baseCfg -Override @{ packages = @{ installKubectl = $true }; customSection = @{ enabled = $true } }
     $leakedProps = @($htMerged.PSObject.Properties.Name | Where-Object { $_ -in @('Keys', 'Values', 'Count', 'IsReadOnly', 'SyncRoot') })
-    Assert-True "Merge-BoxConfigObject supports Hashtable overrides without corrupting properties" ($leakedProps.Count -eq 0 -and -not [bool]$htMerged.packages.installKubectl -and [bool]$htMerged.packages.installNodeLts -and [bool]$htMerged.customSection.enabled)
+    Assert-True "Merge-BoxConfigObject supports Hashtable overrides without corrupting properties" ($leakedProps.Count -eq 0 -and [bool]$htMerged.packages.installKubectl -and -not [bool]$htMerged.packages.installNodeLts -and [bool]$htMerged.customSection.enabled)
 
     # Finding 2: Reject non-object box.local.json (array and scalar)
     [System.IO.File]::WriteAllText($localFile, '["oops"]', (New-Object System.Text.UTF8Encoding($false)))
