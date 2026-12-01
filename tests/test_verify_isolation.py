@@ -549,8 +549,6 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         }
         nc_script = "exit 1\n"
         dig_script = "exit 1\n"
-        # Note: dynamic /etc/os-release codename substitution inside apt preset is tracked in #189;
-        # verify the apt preset constructs and probes archive.ubuntu.com/.../Release end-to-end.
         curl_script = (
             'url="${*: -1}"\n'
             'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
@@ -561,20 +559,24 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             "fi\n"
             "exit 22\n"
         )
-        proc, _, _, curl_calls = self._run_verify_script(
-            policy,
-            nc_script,
-            dig_script,
-            curl_script,
-            os_release_text='ID=ubuntu\nVERSION_CODENAME=noble\n',
-        )
-        self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
-        release_urls = [c.split()[-1] for c in curl_calls if "/ubuntu/dists/" in c]
-        self.assertTrue(
-            any(re.match(r"^http://archive\.ubuntu\.com/ubuntu/dists/[a-z]+/Release$", u) for u in release_urls),
-            curl_calls,
-        )
-        self.assertIn("[PASS] Allowlisted egress works via proxy (http://archive.ubuntu.com/ubuntu/dists/", proc.stdout)
+        for os_rel, expected_codename in (
+            ('ID=ubuntu\nVERSION_CODENAME=noble\n', "noble"),
+            ('ID=ubuntu\nVERSION_CODENAME="jammy"\n', "jammy"),
+            ('ID=ubuntu\nVERSION_CODENAME="invalid/codename!"\n', "resolute"),
+            ('ID=ubuntu\n', "resolute"),
+        ):
+            proc, _, _, curl_calls = self._run_verify_script(
+                policy,
+                nc_script,
+                dig_script,
+                curl_script,
+                os_release_text=os_rel,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+            expected_url = f"http://archive.ubuntu.com/ubuntu/dists/{expected_codename}/Release"
+            release_urls = [c.split()[-1] for c in curl_calls if "/ubuntu/dists/" in c]
+            self.assertIn(expected_url, release_urls, curl_calls)
+            self.assertIn(f"[PASS] Allowlisted egress works via proxy ({expected_url})", proc.stdout)
 
     def test_missing_nc_or_dig_fails_closed(self):
         policy = {
