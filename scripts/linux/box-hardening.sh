@@ -255,8 +255,9 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
         f"table inet {NFT_TABLE} {{",
     ]
 
+    needs_drop_chain = bool(block_host_and_lan or (egress_mode == "allowlist" and not maintenance_egress_open))
     log_drops = bool(net_cfg.get("logDrops", True)) and probe_log_support
-    if block_host_and_lan and log_drops:
+    if needs_drop_chain and log_drops:
         probe_rule = (
             "table inet __box_log_probe {\n"
             "    chain c {\n"
@@ -273,7 +274,7 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
             )
             log_drops = False
 
-    if block_host_and_lan and log_drops:
+    if needs_drop_chain and log_drops:
         lines.extend([
             "    chain log_and_drop {",
             '        limit rate 5/minute burst 10 packets log prefix "[wsl-agent-sandbox-drop] "',
@@ -368,8 +369,29 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
     }
     return "\n".join(lines) + "\n", block_host_and_lan, egress_cfg
 
+def install_nftables_rules(conf_file, rules_text):
+    with open(conf_file, "w", encoding="utf-8") as f:
+        f.write(rules_text)
+    os.chmod(conf_file, 0o600)
+
+    # Validate candidate ruleset before deleting active tables so failed loads never fail open.
+    res_check = run(["nft", "-c", "-f", conf_file], check=False)
+    if res_check.returncode != 0:
+        print(f"[box-hardening] ERROR validating nftables config: {res_check.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+    # Replace ONLY our table so Docker / other distros / other profiles are never disrupted.
+    run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
+    run(["nft", "delete", "table", "inet", "wsl_agent_sandbox"], check=False)
+    run(["nft", "delete", "table", "inet", "ubuntu_agent_box"], check=False)
+    res = run(["nft", "-f", conf_file], check=False)
+    if res.returncode != 0:
+        print(f"[box-hardening] ERROR loading nftables: {res.stderr}", file=sys.stderr)
+        sys.exit(1)
+
 if dry_run_nft:
-    nft_text, _, _ = render_nftables_rules(has_loopback0=False, probe_log_support=False)
+    probe_logs = os.environ.get("BOX_PROBE_LOG_SUPPORT") == "1"
+    nft_text, _, _ = render_nftables_rules(has_loopback0=False, probe_log_support=probe_logs)
     with open(nft_conf_file, "w", encoding="utf-8") as f:
         f.write(nft_text)
     sys.exit(0)
@@ -825,18 +847,7 @@ def sync_mirrored_ip_rules(enable_uid, enable_shared):
                 if r.returncode != 0:
                     break
 
-with open(nft_conf_file, "w", encoding="utf-8") as f:
-    f.write(nft_text)
-os.chmod(nft_conf_file, 0o600)
-
-# Replace ONLY our table so Docker / other distros / other profiles are never disrupted.
-run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
-run(["nft", "delete", "table", "inet", "wsl_agent_sandbox"], check=False)
-run(["nft", "delete", "table", "inet", "ubuntu_agent_box"], check=False)
-res = run(["nft", "-f", nft_conf_file], check=False)
-if res.returncode != 0:
-    print(f"[box-hardening] ERROR loading nftables: {res.stderr}", file=sys.stderr)
-    sys.exit(1)
+install_nftables_rules(nft_conf_file, nft_text)
 
 enable_uid_mirrored = bool(has_loopback0 and block_host_and_lan)
 enable_shared_mirrored = bool(has_loopback0 and (enable_uid_mirrored or any_sandbox_mangle_tables_active()))

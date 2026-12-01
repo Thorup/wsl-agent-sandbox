@@ -102,7 +102,14 @@ class TestApplyPolicyEnv(unittest.TestCase):
 
 @unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
 class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
-    def _render_nft(self, maintenance_open: bool) -> str:
+    def _render_nft(
+        self,
+        maintenance_open: bool,
+        block_host_and_lan: bool = True,
+        log_drops: bool = False,
+        probe_log_support: bool = False,
+        path_prefix: str | None = None,
+    ) -> str:
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_path = os.path.join(tmpdir, "policy.json")
             host_ips_path = os.path.join(tmpdir, "host_ips.txt")
@@ -114,8 +121,8 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
                 "agentUser": {"name": "agent", "uid": 26040, "gid": 26040},
                 "network": {
                     "egressMode": "allowlist",
-                    "blockHostAndLan": True,
-                    "logDrops": False,
+                    "blockHostAndLan": block_host_and_lan,
+                    "logDrops": log_drops,
                     "blockedCidrs": ["10.0.0.0/8", "192.168.0.0/16"],
                     "allowedHostPorts": [],
                 },
@@ -133,6 +140,12 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
                 env["BOX_MAINTENANCE_EGRESS_OPEN"] = "1"
             else:
                 env.pop("BOX_MAINTENANCE_EGRESS_OPEN", None)
+            if probe_log_support:
+                env["BOX_PROBE_LOG_SUPPORT"] = "1"
+            else:
+                env.pop("BOX_PROBE_LOG_SUPPORT", None)
+            if path_prefix:
+                env["PATH"] = f"{path_prefix}:{env.get('PATH', '')}"
 
             res = subprocess.run(
                 ["bash", BOX_HARDENING_SH, "--dry-run-nft", policy_path, host_ips_path, nft_path],
@@ -160,6 +173,112 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         self.assertIn("172.24.160.1", nft)
         self.assertIn("10.0.0.0/8", nft)
         self.assertNotIn("\n        drop\n", nft)
+
+    def test_allowlist_only_with_log_drops_emits_log_and_drop_chain(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            os.makedirs(mock_bin, exist_ok=True)
+            nft_stub = os.path.join(mock_bin, "nft")
+            with open(nft_stub, "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\nexit 0\n")
+            os.chmod(nft_stub, 0o755)
+
+            nft_text = self._render_nft(
+                maintenance_open=False,
+                block_host_and_lan=False,
+                log_drops=True,
+                probe_log_support=True,
+                path_prefix=mock_bin,
+            )
+            self.assertIn("    chain log_and_drop {", nft_text)
+            self.assertIn("        jump log_and_drop", nft_text)
+            self.assertLess(nft_text.index("chain log_and_drop {"), nft_text.index("chain output {"))
+
+            real_nft = shutil.which("nft") or ("/usr/sbin/nft" if os.path.isfile("/usr/sbin/nft") else None)
+            if real_nft:
+                nft_conf = os.path.join(tmpdir, "rendered.conf")
+                with open(nft_conf, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(nft_text)
+                chk = subprocess.run([real_nft, "-c", "-f", nft_conf], text=True, capture_output=True)
+                if chk.returncode != 0 and "Operation not permitted" not in chk.stderr:
+                    self.fail(f"nft -c -f failed on allowlist-only ruleset:\n{chk.stderr}\n{nft_text}")
+
+            maint_text = self._render_nft(
+                maintenance_open=True,
+                block_host_and_lan=False,
+                log_drops=True,
+                probe_log_support=True,
+                path_prefix=mock_bin,
+            )
+            self.assertNotIn("chain log_and_drop {", maint_text)
+            self.assertNotIn("jump log_and_drop", maint_text)
+
+    def test_install_nftables_rules_validates_before_deleting_existing_table(self):
+        import ast
+        import re
+
+        with open(BOX_HARDENING_SH, encoding="utf-8") as f:
+            script_text = f.read()
+        match = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF\b", script_text, re.DOTALL)
+        self.assertIsNotNone(match)
+        header_part = match.group(1).split("# --- A.", 1)[0]
+        tree = ast.parse(header_part, filename=BOX_HARDENING_SH)
+        kept = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+            or (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+            )
+        ]
+        mod_ast = ast.Module(body=kept, type_ignores=[])
+        ast.fix_missing_locations(mod_ast)
+
+        for check_rc in (1, 0):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                mock_bin = os.path.join(tmpdir, "mock-bin")
+                nft_log = os.path.join(tmpdir, "nft-calls.log")
+                conf_file = os.path.join(tmpdir, "nftables.conf")
+                os.makedirs(mock_bin, exist_ok=True)
+                nft_stub = os.path.join(mock_bin, "nft")
+                with open(nft_stub, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        f'echo "$*" >> "{nft_log}"\n'
+                        f'if [[ "${{1:-}}" == "-c" ]]; then echo "mock check rc={check_rc}" >&2; exit {check_rc}; fi\n'
+                        "exit 0\n"
+                    )
+                os.chmod(nft_stub, 0o755)
+
+                ns = {"agent_uid": 26040}
+                exec(compile(mod_ast, BOX_HARDENING_SH, "exec"), ns)
+                orig_path = os.environ.get("PATH", "")
+                os.environ["PATH"] = f"{mock_bin}:{orig_path}"
+                try:
+                    if check_rc != 0:
+                        import contextlib
+                        import io
+
+                        err_buf = io.StringIO()
+                        with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                            ns["install_nftables_rules"](conf_file, "table inet wsl_agent_sandbox_26040 {}\n")
+                        self.assertEqual(ctx.exception.code, 1)
+                        self.assertIn("ERROR validating nftables config", err_buf.getvalue())
+                        with open(nft_log, encoding="utf-8") as lf:
+                            calls = lf.read().splitlines()
+                        self.assertEqual(len(calls), 1, calls)
+                        self.assertTrue(calls[0].startswith("-c -f "), calls)
+                    else:
+                        ns["install_nftables_rules"](conf_file, "table inet wsl_agent_sandbox_26040 {}\n")
+                        with open(nft_log, encoding="utf-8") as lf:
+                            calls = lf.read().splitlines()
+                        self.assertGreaterEqual(len(calls), 3, calls)
+                        self.assertTrue(calls[0].startswith("-c -f "), calls)
+                        self.assertTrue(any(c.startswith("delete table inet wsl_agent_sandbox_26040") for c in calls[1:-1]))
+                        self.assertTrue(calls[-1].startswith("-f "), calls)
+                finally:
+                    os.environ["PATH"] = orig_path
 
     def test_scripts_ordering_and_proxy_unset_contracts(self):
         with open(APPLY_POLICY_SH, encoding="utf-8") as f:
