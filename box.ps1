@@ -657,9 +657,8 @@ function Invoke-Verify {
         [void](Sync-DockerDesktopSocketBridge)
     }
 
-    # Ensure host_ips.txt is fresh
-    $hostIps = (Get-WindowsHostIPs) -join "`n"
-    Copy-TextToWsl -DistroName $distro -Content ($hostIps + "`n") -RemotePath '/etc/wsl-agent-sandbox/host_ips.txt' -Mode '0600'
+    # Ensure host_ips.txt and nftables/NO_PROXY rules are in sync
+    Sync-HostIpsIfChanged -Config $Config
 
     $overallFailed = $false
     $blockHostAndLan = $true

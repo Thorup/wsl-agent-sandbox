@@ -389,6 +389,21 @@ class TestRepoContracts(unittest.TestCase):
         ):
             self.assertIn(unit, audit_body, f"Invoke-AuditLogs missing {unit}")
 
+        # Invoke-Verify must sync host_ips.txt via Sync-HostIpsIfChanged (never raw Copy-TextToWsl)
+        verify_match = re.search(r"function Invoke-Verify\s*\{(.*?)\n\}", box_ps1, re.DOTALL)
+        self.assertIsNotNone(verify_match, "Could not locate Invoke-Verify in box.ps1")
+        verify_body = verify_match.group(1)
+        self.assertIn(
+            "Sync-HostIpsIfChanged",
+            verify_body,
+            "Invoke-Verify must call Sync-HostIpsIfChanged to keep nftables and NO_PROXY in sync",
+        )
+        self.assertNotRegex(
+            verify_body,
+            r"Copy-TextToWsl[^\n]*host_ips\.txt",
+            "Invoke-Verify must not write host_ips.txt directly via Copy-TextToWsl",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
