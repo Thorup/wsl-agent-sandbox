@@ -1150,8 +1150,45 @@ try {
 
     $partialDockerCfg = Get-ValidHashtableConfig
     $partialDockerCfg.docker.Remove('allowBindPrefixes')
-    Assert-BoxConfigValid -Config $partialDockerCfg
-    Assert-True "Assert-BoxConfigValid handles [hashtable] omitting docker.allowBindPrefixes under StrictMode" $true
+    Assert-Throws "Assert-BoxConfigValid rejects [hashtable] omitting required docker.allowBindPrefixes cleanly (no StrictMode PropertyNotFound)" {
+        Assert-BoxConfigValid -Config $partialDockerCfg
+    } "Missing required property 'docker\.allowBindPrefixes'"
+
+    # Reject every box.schema.json required property when missing (hashtable + parsed JSON)
+    $missingRequiredCases = @(
+        @{ Label = 'sharedFolders'; Mutate = { param($h) $h.Remove('sharedFolders') } },
+        @{ Label = 'agentUser.uid'; Mutate = { param($h) $h.agentUser.Remove('uid') } },
+        @{ Label = 'agentUser.gid'; Mutate = { param($h) $h.agentUser.Remove('gid') } },
+        @{ Label = 'image.release'; Mutate = { param($h) $h.image.Remove('release') } },
+        @{ Label = 'image.cacheDir'; Mutate = { param($h) $h.image.Remove('cacheDir') } },
+        @{ Label = 'network.blockHostAndLan'; Mutate = { param($h) $h.network.Remove('blockHostAndLan') } },
+        @{ Label = 'network.allowedHostPorts'; Mutate = { param($h) $h.network.Remove('allowedHostPorts') } },
+        @{ Label = 'network.blockedCidrs'; Mutate = { param($h) $h.network.Remove('blockedCidrs') } },
+        @{ Label = 'docker.enabled'; Mutate = { param($h) $h.docker.Remove('enabled') } },
+        @{ Label = 'docker.allowBindPrefixes'; Mutate = { param($h) $h.docker.Remove('allowBindPrefixes') } },
+        @{ Label = 'docker.allowBuildKit'; Mutate = { param($h) $h.docker.Remove('allowBuildKit') } },
+        @{ Label = 'docker.allowCapAdd'; Mutate = { param($h) $h.docker.Remove('allowCapAdd') } },
+        @{ Label = 'packages.apt'; Mutate = { param($h) $h.packages.Remove('apt') } }
+    )
+    foreach ($case in $missingRequiredCases) {
+        Assert-Throws "Rejects missing required property $($case.Label)" {
+            $h = Get-ValidHashtableConfig
+            & $case.Mutate $h
+            Assert-BoxConfigValid -Config $h
+        } ("Missing required property '" + [regex]::Escape($case.Label) + "'")
+    }
+
+    # Valid config with empty arrays [] for every required array field passes
+    $emptyArraysCfg = Get-ValidHashtableConfig
+    $emptyArraysCfg.sharedFolders = @()
+    $emptyArraysCfg.network.allowedHostPorts = @()
+    $emptyArraysCfg.network.blockedCidrs = @()
+    $emptyArraysCfg.docker.allowBindPrefixes = @()
+    $emptyArraysCfg.docker.allowCapAdd = @()
+    $emptyArraysCfg.packages.apt = @()
+    $emptyArraysJson = $emptyArraysCfg | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    Assert-BoxConfigValid -Config $emptyArraysJson
+    Assert-True "Accepts valid JSON config with empty arrays [] for all required array fields" $true
 
     $listIfAst = $boxAst.Find({
         param($node)
