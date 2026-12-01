@@ -189,11 +189,11 @@ enforce_sudo_hardening() {
 AGENT_NAME="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d["agentUser"]["name"])' "${POLICY_FILE}")"
 ARCH="$(dpkg --print-architecture)"
 export DEBIAN_FRONTEND=noninteractive
-unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset BASH_ENV HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 
 run_as_agent_no_proxy() {
   local cmd="$1"
-  su -s /bin/bash - "${AGENT_NAME}" -c "unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; ${cmd}"
+  su -s /bin/bash - "${AGENT_NAME}" -c "unset BASH_ENV HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; ${cmd}"
 }
 
 MAINTENANCE_EGRESS_ACTIVE=0

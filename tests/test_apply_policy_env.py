@@ -176,9 +176,104 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         self.assertGreater(install_pos, open_pos)
         self.assertGreater(restore_pos, install_pos)
 
-        self.assertIn("unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy", install_sh)
-        self.assertIn("unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy", upgrade_sh)
+        expected_unset = "unset BASH_ENV HTTP_PROXY HTTPS_PROXY http_proxy https_proxy"
+        self.assertIn(expected_unset, install_sh)
+        self.assertIn(expected_unset, upgrade_sh)
         self.assertIn("BOX_MAINTENANCE_EGRESS_OPEN=1 /usr/local/sbin/box-hardening.sh", upgrade_sh)
+
+    def test_unset_bash_env_prevents_nested_bash_from_reexporting_proxy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile_script = os.path.join(tmpdir, "99-agent-box.sh")
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            os.makedirs(mock_bin, exist_ok=True)
+            with open(profile_script, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    f'export BASH_ENV="{profile_script}"\n'
+                    'export HTTP_PROXY="http://127.0.0.1:3128"\n'
+                    'export HTTPS_PROXY="http://127.0.0.1:3128"\n'
+                    'export http_proxy="http://127.0.0.1:3128"\n'
+                    'export https_proxy="http://127.0.0.1:3128"\n'
+                )
+
+            # Negative control: unsetting proxy vars without BASH_ENV lets nested bash re-export them.
+            env = os.environ.copy()
+            env["BASH_ENV"] = profile_script
+            env["HTTP_PROXY"] = "http://127.0.0.1:3128"
+            env["HTTPS_PROXY"] = "http://127.0.0.1:3128"
+            probe_cmd = 'bash -c \'printf "%s|%s|%s" "${HTTP_PROXY:-}" "${HTTPS_PROXY:-}" "${BASH_ENV:-}"\''
+            neg = subprocess.run(
+                ["bash", "-c", f"unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; {probe_cmd}"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(neg.returncode, 0, neg.stderr)
+            self.assertEqual(neg.stdout, f"http://127.0.0.1:3128|http://127.0.0.1:3128|{profile_script}")
+
+            # Mock su to simulate login shell sourcing 99-agent-box.sh before running -c command.
+            mock_su = os.path.join(mock_bin, "su")
+            with open(mock_su, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'cmd="${*: -1}"\n'
+                    f'source "{profile_script}"\n'
+                    'bash -c "${cmd}"\n'
+                )
+            os.chmod(mock_su, 0o755)
+            env_with_mock = env.copy()
+            env_with_mock["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+
+            for script_path in (INSTALL_TOOLS_SH, UPGRADE_TOOLS_SH):
+                with open(script_path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+
+                top_unset = next(
+                    (line.strip() for line in lines if line.strip().startswith("unset ") and "HTTP_PROXY" in line),
+                    "",
+                )
+                self.assertIn("BASH_ENV", top_unset, f"Top-level unset missing BASH_ENV in {script_path}")
+
+                # Verify top-level unset keeps nested non-interactive bash subshells proxy-free.
+                top_res = subprocess.run(
+                    ["bash", "-c", f"{top_unset}; {probe_cmd}"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(top_res.returncode, 0, top_res.stderr)
+                self.assertEqual(top_res.stdout, "||", f"Unexpected env leak via top-level unset in {script_path}")
+
+                # Extract run_as_agent_no_proxy() and verify nested bash subshells stay proxy-free.
+                fn_lines = []
+                in_fn = False
+                for line in lines:
+                    if line.startswith("run_as_agent_no_proxy()"):
+                        in_fn = True
+                    if in_fn:
+                        fn_lines.append(line)
+                        if line.strip() == "}":
+                            break
+                fn_body = "\n".join(fn_lines)
+                self.assertIn("run_as_agent_no_proxy()", fn_body, f"Missing helper in {script_path}")
+
+                helper_res = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f'AGENT_NAME=agent\n{fn_body}\nrun_as_agent_no_proxy "$1"',
+                        "_",
+                        probe_cmd,
+                    ],
+                    env=env_with_mock,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(helper_res.returncode, 0, helper_res.stderr)
+                self.assertEqual(
+                    helper_res.stdout,
+                    "||",
+                    f"Unexpected env leak via run_as_agent_no_proxy in {script_path}",
+                )
 
 
 @unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
