@@ -125,6 +125,8 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         log_drops: bool = False,
         probe_log_support: bool = False,
         path_prefix: str | None = None,
+        host_ips_text: str = "172.24.160.1\n",
+        allowed_host_ports: list[dict] | None = None,
     ) -> str:
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_path = os.path.join(tmpdir, "policy.json")
@@ -140,13 +142,13 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
                     "blockHostAndLan": block_host_and_lan,
                     "logDrops": log_drops,
                     "blockedCidrs": ["10.0.0.0/8", "192.168.0.0/16"],
-                    "allowedHostPorts": [],
+                    "allowedHostPorts": allowed_host_ports or [],
                 },
             }
             with open(policy_path, "w", encoding="utf-8") as f:
                 json.dump(policy, f)
             with open(host_ips_path, "w", encoding="utf-8") as f:
-                f.write("172.24.160.1\n")
+                f.write(host_ips_text)
             with open(resolv_path, "w", encoding="utf-8") as f:
                 f.write("nameserver 10.255.255.254\n")
 
@@ -195,6 +197,40 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         self.assertIn("172.24.160.1", nft)
         self.assertIn("10.0.0.0/8", nft)
         self.assertNotIn("\n        drop\n", nft)
+
+    def test_allowed_host_ports_emits_ipv4_and_ipv6_accept_rules_before_drops(self):
+        import re
+
+        nft = self._render_nft(
+            maintenance_open=False,
+            block_host_and_lan=True,
+            host_ips_text="192.168.1.50\nfd00::50\n",
+            allowed_host_ports=[
+                {"port": 8080, "protocol": "tcp"},
+                {"port": 5353, "protocol": "udp"},
+            ],
+        )
+        tcp_v4 = re.search(r"^\s*ip daddr \{[^}]*\b192\.168\.1\.50\b[^}]*\} tcp dport \{ 8080 \} accept$", nft, re.M)
+        tcp_v6 = re.search(r"^\s*ip6 daddr \{[^}]*\bfd00::50\b[^}]*\} tcp dport \{ 8080 \} accept$", nft, re.M)
+        udp_v4 = re.search(r"^\s*ip daddr \{[^}]*\b192\.168\.1\.50\b[^}]*\} udp dport \{ 5353 \} accept$", nft, re.M)
+        udp_v6 = re.search(r"^\s*ip6 daddr \{[^}]*\bfd00::50\b[^}]*\} udp dport \{ 5353 \} accept$", nft, re.M)
+        drop_v4 = re.search(r"^\s*ip daddr \{[^}]*\b192\.168\.1\.50\b[^}]*\} drop$", nft, re.M)
+        drop_v6 = re.search(r"^\s*ip6 daddr \{[^}]*\bfd00::50\b[^}]*\} drop$", nft, re.M)
+
+        for name, m in (
+            ("tcp_v4", tcp_v4),
+            ("tcp_v6", tcp_v6),
+            ("udp_v4", udp_v4),
+            ("udp_v6", udp_v6),
+            ("drop_v4", drop_v4),
+            ("drop_v6", drop_v6),
+        ):
+            self.assertIsNotNone(m, f"Missing {name} rule in:\n{nft}")
+
+        self.assertLess(tcp_v4.start(), drop_v4.start())
+        self.assertLess(udp_v4.start(), drop_v4.start())
+        self.assertLess(tcp_v6.start(), drop_v6.start())
+        self.assertLess(udp_v6.start(), drop_v6.start())
 
     def test_allowlist_only_with_log_drops_emits_log_and_drop_chain(self):
         with tempfile.TemporaryDirectory() as tmpdir:
