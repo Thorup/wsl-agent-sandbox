@@ -1,0 +1,128 @@
+{
+  "$schema": "./box.schema.json",
+  "distroName": "wsl-agent-sandbox",
+  "installDir": "%LOCALAPPDATA%\\WSL\\wsl-agent-sandbox",
+  "agentUser": {
+    "name": "agent",
+    "uid": 26040,
+    "gid": 26040
+  },
+  "image": {
+    "release": "26.04",
+    "arch": "amd64",
+    "url": "",
+    "sha256": "",
+    "cacheDir": ".cache"
+  },
+  "sharedFolders": [
+    {
+      "name": "workspace",
+      "windowsPath": "C:\\Users\\yourname\\projects\\sandbox-workspace",
+      "mode": "rw",
+      "allowDockerBind": true
+    },
+    {
+      "name": "reference-docs",
+      "windowsPath": "C:\\Users\\yourname\\Documents\\reference",
+      "mode": "ro",
+      "allowDockerBind": false
+    }
+  ],
+  "network": {
+    "blockHostAndLan": true,
+    "allowedHostPorts": [
+      {
+        "port": 11434,
+        "protocol": "tcp",
+        "comment": "Local Ollama API on Windows host"
+      },
+      {
+        "port": 6443,
+        "protocol": "tcp",
+        "comment": "kubectl port-forward or local Kubernetes API"
+      }
+    ],
+    "blockedCidrs": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16",
+      "100.64.0.0/10"
+    ]
+  },
+  "docker": {
+    "enabled": true,
+    "allowBindPrefixes": [
+      "/home/agent",
+      "/shared/workspace"
+    ],
+    "allowBuildKit": true,
+    "allowCapAdd": [],
+    "denyEndpoints": [
+      "/plugins",
+      "/swarm",
+      "/services",
+      "/nodes",
+      "/secrets",
+      "/configs",
+      "/tasks"
+    ]
+  },
+  "packages": {
+    "apt": [
+      "ca-certificates",
+      "curl",
+      "git",
+      "build-essential",
+      "jq",
+      "ripgrep",
+      "fd-find",
+      "nftables",
+      "python3",
+      "python3-venv",
+      "python3-pip",
+      "unzip",
+      "zip",
+      "openssh-client",
+      "gnupg",
+      "lsb-release",
+      "iproute2",
+      "bind9-dnsutils",
+      "iputils-ping",
+      "netcat-openbsd",
+      "tmux",
+      "vim",
+      "less",
+      "pkg-config",
+      "libssl-dev",
+      "libicu-dev"
+    ],
+    "installDockerCli": true,
+    "installUv": true,
+    "installNodeLts": true,
+    "installPnpm": true,
+    "installGeminiCli": true,
+    "installClaudeCode": false,
+    "installKubectl": true,
+    "installAwsCli": false,
+    "installGcloudCli": false,
+    "installAzureCli": false,
+    "installAzureDevopsCli": false,
+    "installGithubCli": true,
+    "installJiraCli": false,
+    "installUpctl": false,
+    "installDotnetSdk": false,
+    "installRust": true,
+    "installCodexCli": false,
+    "installOpenCode": false,
+    "installAider": false,
+    "installHelm": true,
+    "installOpenTofu": false,
+    "installTerraform": true,
+    "installPlaywrightChromium": true,
+    "installPlaywrightFirefox": false
+  },
+  "ide": {
+    "configureRemoteWsl": true
+  }
+}
