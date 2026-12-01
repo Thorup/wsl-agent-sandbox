@@ -60,7 +60,7 @@ All commands accept:
 
 | Command | Description |
 | :--- | :--- |
-| `.\box.ps1 snapshot [path] [-Golden]` | Export a `.tar` backup of the distro (pass `-Golden` to save `.cache\<distro>-golden.tar`). |
+| `.\box.ps1 snapshot [path] [-Golden] [-Force]` | Export a `.tar` backup of the distro (pass `-Golden` to save `.cache\<distro>-golden.tar`; pass `-Force` to bypass the seeded-secrets confirmation on `-Golden`). |
 | `.\box.ps1 restore <path> [-Force]` | Import a `.tar` backup, re-apply `box.json` policy, and run `verify`. |
 | `.\box.ps1 reset [-Full] [-SaveGolden] [-Force]` | Fast-restore from golden snapshot (or pass `-Full` for a clean Ubuntu rebuild). |
 | `.\box.ps1 destroy [-Force]` | Unregister and remove the WSL distribution completely. |

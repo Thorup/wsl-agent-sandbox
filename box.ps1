@@ -204,14 +204,23 @@ function Get-GoldenSnapshotPath {
     return (Join-Path $cacheDir "$($Config.distroName)-golden.tar")
 }
 
+function Test-BoxInteractiveInput {
+    return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+}
+
 function Invoke-Snapshot {
     param(
         [Parameter(Mandatory)]$Config,
         [string]$OutFile = '',
-        [switch]$Golden
+        [switch]$Golden,
+        [switch]$Force
     )
     if (-not (Test-WslDistroExists -DistroName $Config.distroName)) {
         throw "Distro '$($Config.distroName)' does not exist."
+    }
+    $agentName = [string]$Config.agentUser.name
+    if ($agentName -notmatch '^[a-z_][a-z0-9_-]{0,31}$') {
+        throw "Invalid agentUser.name '$agentName'."
     }
     $cacheDir = Expand-BoxPath -RawPath $Config.image.cacheDir -BaseDir $StateRoot
     if ($Golden) {
@@ -221,6 +230,36 @@ function Invoke-Snapshot {
         $OutFile = Join-Path $cacheDir "$($Config.distroName)-$stamp.tar"
     } else {
         $OutFile = Expand-BoxPath -RawPath $OutFile -BaseDir $StateRoot
+    }
+
+    $probeScript = @"
+for p in \
+  /etc/wsl-agent-sandbox/credential-proxy.json \
+  /etc/wsl-agent-sandbox/ssh-agent-keys.json \
+  /etc/wsl-agent-sandbox/seeded-services.json \
+  "/home/$agentName/.config/wsl-agent-sandbox/seeded-services.json" \
+  "/home/$agentName/.config/wsl-agent-sandbox/secrets.env"
+do
+  if [ -e "`$p" ]; then
+    printf '%s\n' "`$p"
+  fi
+done
+"@
+    $probeRaw = Invoke-WslRootBash -DistroName $Config.distroName -Script $probeScript -PassThru
+    $foundSecretFiles = @($probeRaw | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($foundSecretFiles.Count -gt 0) {
+        Write-Warning "[snapshot] WARNING: Distro '$($Config.distroName)' currently contains seeded secrets in plaintext ($($foundSecretFiles -join ', ')). Snapshot '$OutFile' will include those credentials! Run '.\box.ps1 clear-secrets' before snapshotting to create a clean archive."
+        if ($Golden -and -not $Force) {
+            if (Test-BoxInteractiveInput) {
+                $answer = Read-Host "Golden snapshot '$OutFile' will include plaintext seeded secrets. Type YES to continue (or run '.\box.ps1 clear-secrets' first)"
+                if ($answer -ne 'YES') {
+                    Write-Host "[snapshot] Aborted."
+                    return
+                }
+            } else {
+                throw "Refusing to create golden snapshot '$OutFile' while seeded secrets are present in non-interactive mode. Run '.\box.ps1 clear-secrets' first or pass -Force."
+            }
+        }
     }
 
     $outParent = Split-Path -Parent $OutFile
@@ -1596,7 +1635,7 @@ switch ($Command) {
         Invoke-Verify -Config $cfg
     }
     'snapshot' {
-        Invoke-Snapshot -Config $cfg -OutFile $Argument -Golden:$Golden
+        Invoke-Snapshot -Config $cfg -OutFile $Argument -Golden:$Golden -Force:$Force
     }
     'restore' {
         Invoke-Restore -Config $cfg -SnapshotPath $Argument -Force:$Force
