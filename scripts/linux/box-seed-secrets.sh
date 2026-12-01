@@ -57,8 +57,12 @@ def deterministic_proxy_ports(uid):
         return 3128, 3129
     if 26100 <= uid <= 26998:
         egress = 30900 + (uid - 26100) * 2
+    elif 23000 <= uid <= 26099:
+        egress = 19100 + (uid - 23000) * 2
+    elif 26999 <= uid <= 27948:
+        egress = 28100 + (uid - 26999) * 2
     else:
-        egress = 29100 + ((uid * 31) % 450) * 2
+        raise ValueError(f"agentUser.uid ({uid}) must be between 23000 and 27948")
     return egress, egress + 1
 
 EGRESS_PROXY_PORT, CRED_PROXY_PORT = deterministic_proxy_ports(AGENT_UID)

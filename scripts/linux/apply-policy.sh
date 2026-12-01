@@ -34,8 +34,12 @@ if uid == 26040:
     egress_port = 3128
 elif 26100 <= uid <= 26998:
     egress_port = 30900 + ((uid - 26100) * 2)
+elif 23000 <= uid <= 26099:
+    egress_port = 19100 + ((uid - 23000) * 2)
+elif 26999 <= uid <= 27948:
+    egress_port = 28100 + ((uid - 26999) * 2)
 else:
-    egress_port = 29100 + (((uid * 31) % 450) * 2)
+    raise ValueError(f"agentUser.uid ({uid}) must be between 23000 and 27948")
 
 net_cfg = policy.get("network", {}) or {}
 egress_mode = net_cfg.get("egressMode", "open")
@@ -333,8 +337,12 @@ if uid == 26040:
     print(3128)
 elif 26100 <= uid <= 26998:
     print(30900 + ((uid - 26100) * 2))
+elif 23000 <= uid <= 26099:
+    print(19100 + ((uid - 23000) * 2))
+elif 26999 <= uid <= 27948:
+    print(28100 + ((uid - 26999) * 2))
 else:
-    print(29100 + (((uid * 31) % 450) * 2))
+    raise SystemExit(f"agentUser.uid ({uid}) must be between 23000 and 27948")
 ' "${POLICY_FILE}")"
 
   if pidof systemd >/dev/null 2>&1; then

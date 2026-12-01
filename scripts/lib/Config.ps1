@@ -51,7 +51,8 @@ function Get-DeterministicProxyPorts {
     <#
     .SYNOPSIS
     Derives deterministic, non-colliding localhost proxy ports from agentUser.uid.
-    All non-default ports stay strictly below 32768 (Linux default ephemeral range).
+    Supported UIDs (23000..27948, with 26040 default and 26100..26998 profiles)
+    map injectively to disjoint port pairs strictly inside 1024..32767.
     #>
     param([Parameter(Mandatory)][int]$Uid)
     if ($Uid -eq 26040) {
@@ -62,8 +63,12 @@ function Get-DeterministicProxyPorts {
     }
     if ($Uid -ge 26100 -and $Uid -le 26998) {
         $egress = 30900 + (($Uid - 26100) * 2)
+    } elseif ($Uid -ge 23000 -and $Uid -le 26099) {
+        $egress = 19100 + (($Uid - 23000) * 2)
+    } elseif ($Uid -ge 26999 -and $Uid -le 27948) {
+        $egress = 28100 + (($Uid - 26999) * 2)
     } else {
-        $egress = 29100 + ((($Uid * 31) % 450) * 2)
+        throw "agentUser.uid ($Uid) must be between 23000 and 27948 (26040 default, 26100..26998 profiles) for collision-free proxy port allocation."
     }
     return [pscustomobject]@{
         EgressPort     = $egress
@@ -533,8 +538,8 @@ function Assert-BoxConfigValid {
     Read-RequiredBoxProperty -Object $agentUserObj -Name 'gid' -FullPath 'agentUser.gid' -Value ([ref]$agentGidVal)
     $uid = [int]$agentUidVal
     $gid = [int]$agentGidVal
-    if ($uid -lt 10000 -or $uid -gt 60000) {
-        throw "agentUser.uid ($uid) must be between 10000 and 60000 so per-UID nftables rules do not collide with UID 1000 in other WSL distros."
+    if ($uid -lt 23000 -or $uid -gt 27948) {
+        throw "agentUser.uid ($uid) must be between 23000 and 27948 so per-UID nftables rules and deterministic proxy ports do not collide with other WSL distros."
     }
     if ($gid -lt 10000 -or $gid -gt 60000) {
         throw "agentUser.gid ($gid) must be between 10000 and 60000."

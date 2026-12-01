@@ -52,10 +52,8 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
             os.makedirs(d, exist_ok=True)
 
         self.policy_path = os.path.join(self.etc_dir, "policy.json")
-        uid = os.getuid() if hasattr(os, "getuid") else 1000
-        gid = os.getgid() if hasattr(os, "getgid") else 1000
         with open(self.policy_path, "w", encoding="utf-8") as f:
-            json.dump({"agentUser": {"name": "agent", "uid": uid, "gid": gid}}, f)
+            json.dump({"agentUser": {"name": "agent", "uid": 26040, "gid": 26040}}, f)
 
     def tearDown(self):
         self.tmp_dir.cleanup()
@@ -84,7 +82,8 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
             f.write('export UPCLOUD_TOKEN="ucat_expired"\n')
         with open(os.path.join(self.env_d_dir, "env.env"), "w", encoding="utf-8") as f:
             f.write('export ACTIVE_VAR="still_valid"\n')
-        ns["rebuild_secrets_env"]()
+        with mock.patch("os.chown", create=True), mock.patch("os.fchown", create=True):
+            ns["rebuild_secrets_env"]()
 
         # Add credential-proxy route for expired service and active service
         with open(ns["PROXY_CFG_FILE"], "w", encoding="utf-8") as f:
