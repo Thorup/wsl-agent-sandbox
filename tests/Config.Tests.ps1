@@ -1329,6 +1329,33 @@ Invoke-Snapshot -Config `$args[0] -Golden:`$$GoldenFlag -Force:`$$ForceFlag
     }
 }
 
+# 'reset' command -SaveGolden flag forwarding tests
+$resetClause = $switchAst.Clauses | Where-Object { $_.Item1.Value -eq 'reset' } | Select-Object -First 1
+Assert-True "Found 'reset' switch clause in box.ps1" ($null -ne $resetClause)
+$resetBodyText = $resetClause.Item2.Extent.Text
+$runResetHarness = {
+    param([bool]$FullFlag, [bool]$SaveGoldenFlag)
+    $script:resetSavedGolden = $null
+    $harness = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$Full = `$$FullFlag
+`$SaveGolden = `$$SaveGoldenFlag
+`$Force = `$true
+`$cfg = [PSCustomObject]@{ distroName = 'test-reset-distro' }
+function Get-GoldenSnapshotPath { param(`$Config) return 'C:\nonexistent\test-reset-distro-golden.tar' }
+function Test-WslDistroExists { param([string]`$DistroName) return `$false }
+function Invoke-Destroy { param(`$Config, [switch]`$Force) }
+function Invoke-Restore { param(`$Config, [string]`$SnapshotPath, [switch]`$Force) }
+function Invoke-Init { param(`$Config, [switch]`$SaveGolden) `$script:resetSavedGolden = [bool]`$SaveGolden }
+& $resetBodyText
+"@
+    & ([scriptblock]::Create($harness))
+    return $script:resetSavedGolden
+}
+Assert-True "box.ps1 reset -Full without -SaveGolden passes SaveGolden=$false" ((& $runResetHarness $true $false) -eq $false)
+Assert-True "box.ps1 reset -Full -SaveGolden passes SaveGolden=$true" ((& $runResetHarness $true $true) -eq $true)
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
