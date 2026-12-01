@@ -13,11 +13,11 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+unset BASH_ENV HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 
 run_as_agent_no_proxy() {
   local cmd="$1"
-  su -s /bin/bash - "${AGENT_NAME}" -c "unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; ${cmd}"
+  su -s /bin/bash - "${AGENT_NAME}" -c "unset BASH_ENV HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; ${cmd}"
 }
 
 flag() {
