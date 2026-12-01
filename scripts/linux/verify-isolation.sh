@@ -212,22 +212,52 @@ else
   fi
 fi
 
+resolve_allowlist_probe_url() {
+  local policy_file="${1:-/etc/wsl-agent-sandbox/verify-policy.json}"
+  local os_release_file="${2:-${BOX_OS_RELEASE_FILE:-/etc/os-release}}"
+  python3 -c 'import json, re, sys
+codename = "resolute"
+try:
+    with open(sys.argv[2], encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "VERSION_CODENAME":
+                val = v.strip().strip("\"\x27").strip().lower()
+                if re.match(r"^[a-z0-9-]+$", val):
+                    codename = val
+                break
+except OSError:
+    pass
+presets = {
+    "llm-apis": "https://api.openai.com",
+    "github": "https://github.com",
+    "npm": "https://registry.npmjs.org",
+    "pypi": "https://pypi.org",
+    "apt": f"http://archive.ubuntu.com/ubuntu/dists/{codename}/Release",
+}
+with open(sys.argv[1], encoding="utf-8") as pf:
+    d = json.load(pf)
+for item in d.get("allowedDomains", []):
+    s = str(item).strip().lower()
+    if s in presets:
+        print(presets[s])
+        sys.exit(0)
+    if s and not s.startswith("*"):
+        print(f"https://{s}")
+        sys.exit(0)
+' "${policy_file}" "${os_release_file}" 2>/dev/null || true
+}
+
 EGRESS_MODE="open"
 ALLOWED_DOMAIN_COUNT=0
 ALLOWLIST_PROBE_URL=""
 if [[ -r "${VERIFY_POLICY_FILE}" ]]; then
   EGRESS_MODE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("egressMode", "open"))' "${VERIFY_POLICY_FILE}" 2>/dev/null || echo "open")"
   ALLOWED_DOMAIN_COUNT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("allowedDomains", [])))' "${VERIFY_POLICY_FILE}" 2>/dev/null || echo "0")"
-  ALLOWLIST_PROBE_URL="$(python3 -c 'import json,sys
-PRESETS = {"llm-apis": "https://api.openai.com", "github": "https://github.com", "npm": "https://registry.npmjs.org", "pypi": "https://pypi.org", "apt": "http://archive.ubuntu.com/ubuntu/dists/resolute/Release"}
-d = json.load(open(sys.argv[1]))
-for item in d.get("allowedDomains", []):
-    s = str(item).strip().lower()
-    if s in PRESETS:
-        print(PRESETS[s]); sys.exit(0)
-    if s and not s.startswith("*"):
-        print(f"https://{s}"); sys.exit(0)
-' "${VERIFY_POLICY_FILE}" 2>/dev/null || true)"
+  ALLOWLIST_PROBE_URL="$(resolve_allowlist_probe_url "${VERIFY_POLICY_FILE}")"
 fi
 
 probe_dns_records() {
