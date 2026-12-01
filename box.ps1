@@ -1479,6 +1479,9 @@ done
         }
         Write-Host "[destroy] Unregistering '$distro'..."
         & wsl.exe --unregister $distro
+        if ($LASTEXITCODE -ne 0) {
+            throw "wsl --unregister '$distro' failed with exit code $LASTEXITCODE. Refusing to delete '$installDir'."
+        }
     }
     if (Test-Path -LiteralPath $installDir) {
         Write-Host "[destroy] Removing '$installDir'..."
