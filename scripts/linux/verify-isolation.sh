@@ -224,6 +224,13 @@ for item in d.get("allowedDomains", []):
 ' "${VERIFY_POLICY_FILE}" 2>/dev/null || true)"
 fi
 
+probe_dns_records() {
+  local ns="$1"
+  local out=""
+  out="$(dig +short +time=2 +tries=1 "@${ns}" example.com 2>/dev/null || true)"
+  printf '%s\n' "${out}" | grep -vE '^(;|[[:space:]]*$)' || true
+}
+
 if [[ "${EGRESS_MODE}" == "allowlist" ]]; then
   if curl --noproxy '*' -fsS --max-time 4 https://example.com >/dev/null 2>&1; then
     fail "Direct non-proxy internet access bypassed egress allowlist firewall!"
@@ -231,10 +238,24 @@ if [[ "${EGRESS_MODE}" == "allowlist" ]]; then
     pass "Direct internet egress blocked in allowlist mode"
   fi
 
-  if nc -z -u -w 2 1.1.1.1 53 >/dev/null 2>&1 && dig +short +time=2 +tries=1 @1.1.1.1 example.com >/dev/null 2>&1; then
+  nc -z -u -w 2 1.1.1.1 53 >/dev/null 2>&1 || true
+  if [[ -n "$(probe_dns_records "1.1.1.1")" ]]; then
     fail "Direct external DNS query bypassed allowlist firewall!"
   else
     pass "Direct external DNS blocked in allowlist mode"
+  fi
+
+  LOOPBACK_DNS_LEAK=""
+  for lo_ns in 127.0.0.53 127.0.0.1; do
+    if [[ -n "$(probe_dns_records "${lo_ns}")" ]]; then
+      LOOPBACK_DNS_LEAK="${lo_ns}"
+      break
+    fi
+  done
+  if [[ -n "${LOOPBACK_DNS_LEAK}" ]]; then
+    fail "Loopback DNS query via ${LOOPBACK_DNS_LEAK}:53 bypassed allowlist firewall!"
+  else
+    pass "Loopback DNS blocked in allowlist mode (127.0.0.53, 127.0.0.1)"
   fi
 
   BLOCK_CODE="$(curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -s -o /dev/null -w '%{http_connect}' --max-time 6 https://blocked-verify.example.invalid 2>/dev/null || true)"
