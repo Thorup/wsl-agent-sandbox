@@ -6,6 +6,11 @@ import os
 import re
 import unittest
 
+try:
+    import jsonschema
+except ImportError:
+    jsonschema = None
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -15,14 +20,19 @@ class TestRepoContracts(unittest.TestCase):
             schema = json.load(f)
         with open(os.path.join(REPO_ROOT, "box.json"), encoding="utf-8") as f:
             box_cfg = json.load(f)
+        with open(os.path.join(REPO_ROOT, "box.example.json"), encoding="utf-8") as f:
+            box_example = json.load(f)
         with open(os.path.join(REPO_ROOT, "scripts", "linux", "install-tools.sh"), encoding="utf-8") as f:
             install_sh = f.read()
+        with open(os.path.join(REPO_ROOT, "scripts", "linux", "upgrade-tools.sh"), encoding="utf-8") as f:
+            upgrade_sh = f.read()
         with open(os.path.join(REPO_ROOT, "scripts", "linux", "box-hardening.sh"), encoding="utf-8") as f:
             hardening_sh = f.read()
 
         schema_pkg_props = schema["properties"]["packages"]["properties"]
         schema_install_keys = {k for k in schema_pkg_props if k.startswith("install")}
         box_install_keys = {k for k in box_cfg["packages"] if k.startswith("install")}
+        example_install_keys = {k for k in box_example["packages"] if k.startswith("install")}
         install_sh_keys = set(re.findall(r'\bflag\s+(install[A-Za-z0-9_]+)\b', install_sh))
 
         self.assertTrue(schema_install_keys, "Expected install* properties in box.schema.json")
@@ -30,6 +40,11 @@ class TestRepoContracts(unittest.TestCase):
             schema_install_keys,
             box_install_keys,
             "install* keys in box.schema.json and box.json must match",
+        )
+        self.assertEqual(
+            schema_install_keys,
+            example_install_keys,
+            "install* keys in box.schema.json and box.example.json must match",
         )
         self.assertEqual(
             schema_install_keys,
@@ -41,6 +56,60 @@ class TestRepoContracts(unittest.TestCase):
                 f'pkgs.get("{key}"',
                 hardening_sh,
                 f"Expected {key} to be checked in scripts/linux/box-hardening.sh expected_tools",
+            )
+
+        apt_managed_keys = {
+            "installDockerCli",
+            "installNodeLts",
+            "installGcloudCli",
+            "installAzureCli",
+            "installGithubCli",
+            "installOpenTofu",
+            "installTerraform",
+        }
+        upgrade_markers = {
+            "installUv": "uv self update",
+            "installPnpm": "pnpm@latest",
+            "installGeminiCli": "@google/gemini-cli",
+            "installClaudeCode": "@anthropic-ai/claude-code",
+            "installCodexCli": "@openai/codex",
+            "installOpenCode": "opencode-ai",
+            "installAider": "uv tool upgrade aider-chat",
+            "installKubectl": "command -v kubectl",
+            "installAwsCli": "upgrade_aws_cli",
+            "installAzureDevopsCli": "az extension update --name azure-devops",
+            "installJiraCli": "command -v jira",
+            "installUpctl": "command -v upctl",
+            "installDotnetSdk": "upgrade_dotnet_toolchains",
+            "installRust": "rustup\" update",
+            "installHelm": "command -v helm",
+            "installPlaywrightChromium": "playwright install chromium",
+            "installPlaywrightFirefox": "playwright install firefox",
+        }
+        self.assertEqual(
+            schema_install_keys,
+            apt_managed_keys | set(upgrade_markers.keys()),
+            "Every install* flag must be mapped to either apt-get upgrade or an explicit upgrade handler",
+        )
+        self.assertIn("apt-get upgrade", upgrade_sh)
+        for key, marker in sorted(upgrade_markers.items()):
+            self.assertIn(
+                marker,
+                upgrade_sh,
+                f"Expected {key} upgrade marker {marker!r} in scripts/linux/upgrade-tools.sh",
+            )
+
+    @unittest.skipIf(jsonschema is None, "jsonschema package not installed")
+    def test_box_example_validates_against_schema_and_safe_binds(self):
+        with open(os.path.join(REPO_ROOT, "box.schema.json"), encoding="utf-8") as f:
+            schema = json.load(f)
+        with open(os.path.join(REPO_ROOT, "box.example.json"), encoding="utf-8") as f:
+            example = json.load(f)
+        jsonschema.validate(instance=example, schema=schema)
+        for prefix in example.get("docker", {}).get("allowBindPrefixes", []):
+            self.assertFalse(
+                prefix == "/shared" or prefix.startswith("/shared/"),
+                f"box.example.json docker.allowBindPrefixes must not include /shared prefix: {prefix!r}",
             )
 
     def test_embedded_python_heredocs_compile(self):

@@ -92,6 +92,7 @@ jobs:
 
           pairs = [
               ("box.json", "box.schema.json"),
+              ("box.example.json", "box.schema.json"),
               ("examples/secrets.example.json", "secrets.schema.json"),
           ]
           loaded = {}

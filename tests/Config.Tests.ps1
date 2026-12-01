@@ -783,6 +783,10 @@ Assert-Throws "Rejects duplicate packages.dotnetChannels entries" {
     Assert-BoxConfigValid -Config $c
 } 'Duplicate packages\.dotnetChannels'
 
+# Validate box.example.json (PowerShell-level validation catches disallowed /shared prefixes in docker.allowBindPrefixes)
+$exampleCfg = Read-BoxConfig -ConfigPath (Join-Path $RepoRoot 'box.example.json') -IgnoreLocalOverride
+Assert-True "box.example.json parses and validates cleanly" ($null -ne $exampleCfg -and $exampleCfg.distroName -eq 'wsl-agent-sandbox')
+
 # Validate all examples/presets/*.local.json merged over box.json
 $presetFiles = @(Get-ChildItem -Path (Join-Path $RepoRoot 'examples\presets') -Filter '*.local.json' -File | Sort-Object Name)
 Assert-True "Discovers at least one preset under examples/presets/*.local.json" ($presetFiles.Count -gt 0)
