@@ -1132,7 +1132,26 @@ try {
 
     Assert-Throws "Resolve-BoxProfileConfig -ProfileName 'array' fails with contextual path error" {
         [void](Resolve-BoxProfileConfig -RepoRoot $tmpBadProfileRoot -ProfileName 'array')
-    } 'array\.json'
+    } 'array\.json.*must contain a JSON object'
+
+    $configTokens = $null
+    $configParseErrors = $null
+    $configAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'scripts\lib\Config.ps1'), [ref]$configTokens, [ref]$configParseErrors)
+    Assert-True "Config.ps1 parses cleanly" ($configParseErrors.Count -eq 0)
+    $resolveFnAst = $configAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-BoxProfileConfig'
+    }, $false)
+    $readCalls = @($resolveFnAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Read-BoxConfig'
+    }, $true))
+    Assert-True "Resolve-BoxProfileConfig calls Read-BoxConfig only once (no double-parse)" ($readCalls.Count -eq 1)
+
+    $partialDockerCfg = Get-ValidHashtableConfig
+    $partialDockerCfg.docker.Remove('allowBindPrefixes')
+    Assert-BoxConfigValid -Config $partialDockerCfg
+    Assert-True "Assert-BoxConfigValid handles [hashtable] omitting docker.allowBindPrefixes under StrictMode" $true
 
     $listIfAst = $boxAst.Find({
         param($node)
