@@ -278,7 +278,7 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
 
 @unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
 class TestApplyPolicyExitTrap(unittest.TestCase):
-    def _run_main_with_stubs(self, fail_install_tools: bool = False):
+    def _run_main_with_stubs(self, fail_install_tools: bool = False, policy: dict | None = None, dpkg_fail_on_empty: bool = False):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_path = os.path.join(tmpdir, "policy.json")
             host_ips_path = os.path.join(tmpdir, "host_ips.txt")
@@ -291,8 +291,10 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
             mock_bin = os.path.join(tmpdir, "mock-bin")
             os.makedirs(mock_bin, exist_ok=True)
 
+            if policy is None:
+                policy = {"packages": {"apt": []}, "docker": {"enabled": False}, "network": {"egressMode": "open"}}
             with open(policy_path, "w", encoding="utf-8") as f:
-                json.dump({"packages": {"apt": []}, "docker": {"enabled": False}, "network": {"egressMode": "open"}}, f)
+                json.dump(policy, f)
             with open(host_ips_path, "w", encoding="utf-8") as f:
                 f.write("")
 
@@ -307,7 +309,8 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
                     f.write("#!/usr/bin/env bash\nexit 0\n")
             os.chmod(install_tools_stub, 0o755)
 
-            for tool, body in (("id", "echo 0"), ("pidof", "exit 1"), ("ip", "exit 0"), ("dpkg", "exit 0")):
+            dpkg_body = 'if [[ -z "${2:-}" ]]; then exit 2; fi\nexit 0' if dpkg_fail_on_empty else "exit 0"
+            for tool, body in (("id", "echo 0"), ("pidof", "exit 1"), ("ip", "exit 0"), ("dpkg", dpkg_body)):
                 tool_path = os.path.join(mock_bin, tool)
                 with open(tool_path, "w", encoding="utf-8") as f:
                     f.write(f"#!/usr/bin/env bash\n{body}\n")
@@ -346,6 +349,18 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
         self.assertEqual(res.returncode, 42, f"stderr: {res.stderr}")
         self.assertNotIn("unbound variable", res.stderr)
         self.assertEqual(calls, ["open=1", "open=0"])
+
+    def test_main_handles_missing_and_null_docker_packages_network_keys(self):
+        for policy in (
+            {},
+            {"agentUser": {"name": "agent", "uid": 26040, "gid": 26040}},
+            {"packages": None, "docker": None, "network": None},
+        ):
+            res, calls = self._run_main_with_stubs(policy=policy, dpkg_fail_on_empty=True)
+            self.assertEqual(res.returncode, 0, f"policy={policy!r} stderr: {res.stderr}")
+            self.assertNotIn("KeyError", res.stderr)
+            self.assertNotIn("AttributeError", res.stderr)
+            self.assertEqual(calls, ["open=1", "open=0"])
 
 
 if __name__ == "__main__":

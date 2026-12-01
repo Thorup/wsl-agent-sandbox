@@ -182,7 +182,7 @@ main() {
   BOX_MAINTENANCE_EGRESS_OPEN=1 /usr/local/sbin/box-hardening.sh
 
   # Install any newly added apt packages from policy.json
-  mapfile -t APT_PKGS < <(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print("\n".join(d["packages"].get("apt", [])))' "${POLICY_FILE}")
+  mapfile -t APT_PKGS < <(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); pkgs=((d.get("packages") or {}).get("apt") or []); sys.stdout.write("\n".join(pkgs) + ("\n" if pkgs else ""))' "${POLICY_FILE}")
   MISSING=()
   for pkg in "${APT_PKGS[@]}"; do
     if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
@@ -212,8 +212,8 @@ main() {
   maintenance_egress_active=0
   /usr/local/sbin/box-hardening.sh
 
-  DOCKER_ENABLED="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print("1" if d["docker"].get("enabled", True) else "0")' "${POLICY_FILE}")"
-  EGRESS_MODE="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d.get("network", {}).get("egressMode", "open"))' "${POLICY_FILE}")"
+  DOCKER_ENABLED="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print("1" if (d.get("docker") or {}).get("enabled", True) else "0")' "${POLICY_FILE}")"
+  EGRESS_MODE="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print((d.get("network") or {}).get("egressMode") or "open")' "${POLICY_FILE}")"
 
   if pidof systemd >/dev/null 2>&1; then
     systemctl daemon-reload
