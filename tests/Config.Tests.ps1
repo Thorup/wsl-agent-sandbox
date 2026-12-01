@@ -1057,6 +1057,53 @@ $($destroyFnAst.Extent.Text)
     }
 }
 
+# 'shell' command readiness checks (Test-WslDistroExists + Wait-WslSystemdReady)
+$switchAst = $boxAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.SwitchStatementAst]
+}, $false)
+Assert-True "Found command switch AST in box.ps1" ($null -ne $switchAst)
+$shellClause = $switchAst.Clauses | Where-Object { $_.Item1.Value -eq 'shell' } | Select-Object -First 1
+Assert-True "Found 'shell' switch clause in box.ps1" ($null -ne $shellClause)
+
+$shellBodyText = $shellClause.Item2.Extent.Text
+$runShellHarness = {
+    param([bool]$DistroExists, [bool]$SystemdReady, [string]$ProfName)
+    $calls = New-Object System.Collections.Generic.List[string]
+    $harness = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$ProfileName = '$($ProfName -replace "'", "''")'
+`$cfg = [PSCustomObject]@{
+    distroName = 'test-shell-distro'
+    agentUser  = [PSCustomObject]@{ name = 'agent' }
+    docker     = [PSCustomObject]@{ enabled = `$true }
+}
+function Test-WslDistroExists { param([string]`$DistroName) `$script:calls.Add("exists:`$DistroName"); return `$$DistroExists }
+function Sync-DockerDesktopSocketBridge { `$script:calls.Add('docker-bridge') }
+function Wait-WslSystemdReady { param([string]`$DistroName, [int]`$TimeoutSeconds) `$script:calls.Add("systemd:`${DistroName}:`$TimeoutSeconds"); return `$$SystemdReady }
+function Sync-HostIpsIfChanged { param(`$Config) `$script:calls.Add("hostips:`$(`$Config.distroName)") }
+function wsl.exe { `$script:calls.Add("wsl:" + (`$args -join ' ')) }
+& $shellBodyText
+"@
+    $script:calls = $calls
+    & ([scriptblock]::Create($harness))
+    return @($calls)
+}
+
+Assert-Throws "box.ps1 shell fails with init/up hint when distro does not exist" {
+    [void](& $runShellHarness $false $true 'work')
+} "Run '\.\\box\.ps1 init -Profile work' \(or '\.\\box\.ps1 up -Profile work'\) first"
+
+Assert-Throws "box.ps1 shell fails when systemd hardening fails to become ready" {
+    [void](& $runShellHarness $true $false '')
+} 'failed to start systemd hardening'
+
+$shellCallOrder = & $runShellHarness $true $true ''
+Assert-True "box.ps1 shell checks distro, bridges docker, waits 45s for systemd, syncs host IPs, then launches wsl" (
+    ($shellCallOrder -join '|') -eq 'exists:test-shell-distro|docker-bridge|systemd:test-shell-distro:45|hostips:test-shell-distro|wsl:-d test-shell-distro -u agent --cd ~'
+)
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
