@@ -458,22 +458,45 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
             self.assertIn("OUTER_EXIT_FIRED", proc.stdout)
 
-    def _run_upgrade_kubectl_harness(self, fail_download: bool):
+    def _symlink_sys_bin(self, sys_bin: str):
+        for util in (
+            "awk", "bash", "cat", "chmod", "chown", "cp", "dirname", "echo", "env",
+            "find", "grep", "head", "ln", "mkdir", "mktemp", "mv",
+            "printf", "python3", "readlink", "rm", "sed", "sh", "sha256sum", "tail",
+            "tar", "tr", "uname", "wc",
+        ):
+            resolved = shutil.which(util)
+            if resolved:
+                os.symlink(resolved, os.path.join(sys_bin, util))
+
+    def _run_upgrade_kubectl_harness(self, fail_download: bool, with_bash_env_proxy: bool = False):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_path = os.path.join(tmpdir, "policy.json")
             hardening_stub = os.path.join(tmpdir, "box-hardening.sh")
             hardening_log = os.path.join(tmpdir, "hardening.log")
+            env_log = os.path.join(tmpdir, "env.log")
+            profile_script = os.path.join(tmpdir, "99-agent-box.sh")
             work_tmp = os.path.join(tmpdir, "work-tmp")
             mock_bin = os.path.join(tmpdir, "mock-bin")
             sys_bin = os.path.join(tmpdir, "sys-bin")
             kubectl_dest = os.path.join(tmpdir, "installed-kubectl")
             upgrade_copy = os.path.join(tmpdir, "upgrade-tools.sh")
-            os.makedirs(work_tmp, exist_ok=True)
-            os.makedirs(mock_bin, exist_ok=True)
-            os.makedirs(sys_bin, exist_ok=True)
+            for d in (work_tmp, mock_bin, sys_bin):
+                os.makedirs(d, exist_ok=True)
+
+            posix_env_log = self._posix_expr(env_log)
+            posix_profile = self._posix_expr(profile_script)
 
             with open(policy_path, "w", encoding="utf-8") as f:
                 json.dump({"agentUser": {"name": "agent"}, "packages": {"dotnetChannels": []}}, f)
+            with open(profile_script, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    f'export BASH_ENV="{posix_profile}"\n'
+                    'export HTTP_PROXY="http://127.0.0.1:3128"\n'
+                    'export HTTPS_PROXY="http://127.0.0.1:3128"\n'
+                    'export http_proxy="http://127.0.0.1:3128"\n'
+                    'export https_proxy="http://127.0.0.1:3128"\n'
+                )
             with open(hardening_stub, "w", encoding="utf-8", newline="\n") as f:
                 f.write(
                     "#!/usr/bin/env bash\n"
@@ -481,15 +504,7 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                 )
             os.chmod(hardening_stub, 0o755)
 
-            for util in (
-                "awk", "bash", "cat", "chmod", "chown", "cp", "dirname", "echo", "env",
-                "find", "grep", "head", "ln", "mkdir", "mktemp", "mv",
-                "printf", "python3", "readlink", "rm", "sed", "sha256sum", "tail",
-                "tar", "tr", "uname", "wc",
-            ):
-                resolved = shutil.which(util)
-                if resolved:
-                    os.symlink(resolved, os.path.join(sys_bin, util))
+            self._symlink_sys_bin(sys_bin)
 
             with open(os.path.join(mock_bin, "install"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(
@@ -504,6 +519,17 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                 f.write("#!/usr/bin/env bash\necho 0\n")
             with open(os.path.join(mock_bin, "dpkg"), "w", encoding="utf-8", newline="\n") as f:
                 f.write("#!/usr/bin/env bash\necho amd64\n")
+            with open(os.path.join(mock_bin, "apt-get"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\nexit 0\n")
+            with open(os.path.join(mock_bin, "systemctl"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\nexit 0\n")
+            with open(os.path.join(mock_bin, "su"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'cmd="${*: -1}"\n'
+                    f'source "{posix_profile}"\n'
+                    'bash -c "${cmd}"\n'
+                )
             with open(os.path.join(mock_bin, "kubectl"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(
                     "#!/usr/bin/env bash\n"
@@ -511,9 +537,11 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                     "echo '  gitVersion: v1.30.0'\n"
                 )
             with open(os.path.join(mock_bin, "curl"), "w", encoding="utf-8", newline="\n") as f:
+                env_rec = f'echo "curl|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
                 if fail_download:
                     f.write(
                         "#!/usr/bin/env bash\n"
+                        f"{env_rec}"
                         'url="${*: -1}"\n'
                         'if [[ "${url}" == *"stable.txt"* ]]; then echo "v1.31.0"; exit 0; fi\n'
                         "exit 22\n"
@@ -522,6 +550,7 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                     f.write(
                         "#!/usr/bin/env bash\n"
                         "set -euo pipefail\n"
+                        f"{env_rec}"
                         'url="${*: -1}"\n'
                         'out=""\n'
                         'while [[ $# -gt 0 ]]; do\n'
@@ -539,7 +568,7 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                         "fi\n"
                         'cp "${payload_file}" "${out}"\n'
                     )
-            for name in ("install", "id", "dpkg", "kubectl", "curl"):
+            for name in ("install", "id", "dpkg", "apt-get", "systemctl", "su", "kubectl", "curl"):
                 os.chmod(os.path.join(mock_bin, name), 0o755)
 
             content = (
@@ -558,6 +587,13 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{self._posix_expr(mock_bin)}:{self._posix_expr(sys_bin)}"
             env["TMPDIR"] = self._posix_expr(work_tmp)
+            if with_bash_env_proxy:
+                env["BASH_ENV"] = posix_profile
+                env["HTTP_PROXY"] = "http://127.0.0.1:3128"
+                env["HTTPS_PROXY"] = "http://127.0.0.1:3128"
+                env["http_proxy"] = "http://127.0.0.1:3128"
+                env["https_proxy"] = "http://127.0.0.1:3128"
+
             proc = subprocess.run(
                 ["bash", self._posix_expr(upgrade_copy), "toolchains"],
                 env=env,
@@ -567,20 +603,133 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             leftovers = os.listdir(work_tmp)
             with open(hardening_log, encoding="utf-8") as f:
                 hardening_calls = f.read().splitlines()
+            with open(env_log, encoding="utf-8") as f:
+                self._last_env_records = f.read().splitlines()
             return proc, leftovers, hardening_calls
 
     def test_upgrade_tools_mid_run_curl_failure_cleans_tmpdir_and_fires_outer_exit_trap(self):
-        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(fail_download=True)
+        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(
+            fail_download=True, with_bash_env_proxy=True
+        )
         self.assertNotEqual(proc.returncode, 0, "Expected curl failure to abort upgrade-tools.sh")
         self.assertEqual(leftovers, [], f"Leaked temp entries in TMPDIR: {leftovers}")
         self.assertEqual(hardening_calls, ["open=1", "open=0"])
+        self.assertTrue(self._last_env_records)
+        for rec in self._last_env_records:
+            self.assertEqual(rec, "curl|||||")
 
     def test_upgrade_tools_subshell_preserves_parent_version_deltas_and_cleans_tmpdir(self):
-        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(fail_download=False)
+        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(
+            fail_download=False, with_bash_env_proxy=True
+        )
         self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
         self.assertEqual(leftovers, [], f"Leaked temp entries in TMPDIR: {leftovers}")
         self.assertEqual(hardening_calls, ["open=1", "open=0"])
         self.assertIn("kubectl: v1.30.0 -> v1.31.0", proc.stdout)
+        self.assertTrue(self._last_env_records)
+        for rec in self._last_env_records:
+            self.assertEqual(rec, "curl|||||")
+
+    def test_install_tools_end_to_end_clears_bash_env_and_proxy_in_children_and_su(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            posix_tmp = self._posix_expr(tmpdir)
+            policy_path = os.path.join(tmpdir, "policy.json")
+            profile_script = os.path.join(tmpdir, "99-agent-box.sh")
+            env_log = os.path.join(tmpdir, "env.log")
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            sys_bin = os.path.join(tmpdir, "sys-bin")
+            usr_local_bin = os.path.join(tmpdir, "usr-local-bin")
+            install_copy = os.path.join(tmpdir, "install-tools.sh")
+            for d in (mock_bin, sys_bin, usr_local_bin):
+                os.makedirs(d, exist_ok=True)
+
+            posix_profile = self._posix_expr(profile_script)
+            posix_env_log = self._posix_expr(env_log)
+            posix_usr_local_bin = self._posix_expr(usr_local_bin)
+
+            with open(policy_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "agentUser": {"name": "agent", "uid": 26040, "gid": 26040},
+                        "packages": {"installUv": True, "installAider": True},
+                    },
+                    f,
+                )
+            with open(profile_script, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    f'export BASH_ENV="{posix_profile}"\n'
+                    'export HTTP_PROXY="http://127.0.0.1:3128"\n'
+                    'export HTTPS_PROXY="http://127.0.0.1:3128"\n'
+                    'export http_proxy="http://127.0.0.1:3128"\n'
+                    'export https_proxy="http://127.0.0.1:3128"\n'
+                )
+
+            self._symlink_sys_bin(sys_bin)
+
+            for tool, body in (
+                ("id", 'if [[ "${1:-}" == "-u" && $# -eq 1 ]]; then echo 0; else exit 1; fi'),
+                ("dpkg", 'echo amd64'),
+                ("apt-get", 'exit 0'),
+                ("systemctl", 'exit 0'),
+                ("su", f'cmd="${{*: -1}}"\nsource "{posix_profile}"\nbash -c "${{cmd}}"'),
+            ):
+                p = os.path.join(mock_bin, tool)
+                with open(p, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(f"#!/usr/bin/env bash\n{body}\n")
+                os.chmod(p, 0o755)
+
+            mock_curl = os.path.join(mock_bin, "curl")
+            with open(mock_curl, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'echo "curl|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
+                    "cat <<'UVINST'\n"
+                    f'echo "uv_installer|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
+                    'cat > "${UV_INSTALL_DIR}/uv" <<\'UVBIN\'\n'
+                    "#!/usr/bin/env bash\n"
+                    f'echo "uv_cli|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
+                    "bash -c 'echo \"uv_nested_bash|${BASH_ENV:-}|${HTTP_PROXY:-}|${HTTPS_PROXY:-}|${http_proxy:-}|${https_proxy:-}\" >> \"" + posix_env_log + "\"'\n"
+                    "UVBIN\n"
+                    'chmod 0755 "${UV_INSTALL_DIR}/uv"\n'
+                    "UVINST\n"
+                )
+            os.chmod(mock_curl, 0o755)
+
+            content = (
+                self.install_text
+                .replace("/etc/wsl-agent-sandbox/policy.json", self._posix_expr(policy_path))
+                .replace("/usr/local/bin", posix_usr_local_bin)
+                .replace("/home/${AGENT_NAME}", f"{posix_tmp}/home/${{AGENT_NAME}}")
+            )
+            with open(install_copy, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content)
+            os.chmod(install_copy, 0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{self._posix_expr(mock_bin)}:{self._posix_expr(sys_bin)}:{posix_usr_local_bin}"
+            env["BASH_ENV"] = posix_profile
+            env["HTTP_PROXY"] = "http://127.0.0.1:3128"
+            env["HTTPS_PROXY"] = "http://127.0.0.1:3128"
+            env["http_proxy"] = "http://127.0.0.1:3128"
+            env["https_proxy"] = "http://127.0.0.1:3128"
+
+            proc = subprocess.run(
+                ["bash", self._posix_expr(install_copy)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+            with open(env_log, encoding="utf-8") as f:
+                records = f.read().splitlines()
+            stages = {r.split("|", 1)[0]: r for r in records}
+            self.assertEqual(
+                set(stages.keys()),
+                {"curl", "uv_installer", "uv_cli", "uv_nested_bash"},
+                records,
+            )
+            for stage, rec in stages.items():
+                self.assertEqual(rec, f"{stage}|||||", f"Proxy/BASH_ENV leaked in {stage}: {rec}")
 
 
 if __name__ == "__main__":
