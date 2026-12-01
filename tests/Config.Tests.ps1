@@ -127,9 +127,17 @@ Assert-Throws "Rejects non-boolean string network.logDrops = 'false'" {
 # Validate egressMode and allowedDomains
 $allowlistCfg = Copy-Config $baseCfg
 $allowlistCfg.network | Add-Member -NotePropertyName 'egressMode' -NotePropertyValue 'allowlist'
-$allowlistCfg.network | Add-Member -NotePropertyName 'allowedDomains' -NotePropertyValue @('llm-apis', 'api.github.com')
+$allowlistCfg.network | Add-Member -NotePropertyName 'allowedDomains' -NotePropertyValue @('llm-apis', 'github', 'npm', 'pypi', 'apt', 'api.github.com', '*.anthropic.com')
 Assert-BoxConfigValid -Config $allowlistCfg
-Assert-True "Accepts valid network.egressMode=allowlist with allowedDomains" $true
+Assert-True "Accepts valid network.egressMode=allowlist with presets, bare hostnames, and wildcard subdomains" $true
+
+foreach ($badDomain in @('https://api.github.com', 'api.github.com/v1', 'api.github.com:443', '*.', '*..com', '*.*.example.com', 'foo*.example.com', 'foo bar', '', '  ', '.example.com', 'example.com.', '-bad.example.com')) {
+    Assert-Throws "Rejects invalid network.allowedDomains entry '$badDomain'" {
+        $c = Copy-Config $baseCfg
+        $c.network | Add-Member -NotePropertyName 'allowedDomains' -NotePropertyValue @($badDomain) -Force
+        Assert-BoxConfigValid -Config $c
+    } 'Invalid network\.allowedDomains entry'
+}
 
 Assert-Throws "Rejects invalid network.egressMode" {
     $c = Copy-Config $baseCfg

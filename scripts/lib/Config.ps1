@@ -664,9 +664,21 @@ function Assert-BoxConfigValid {
     }
     $allowedDomainsVal = $null
     if ((Read-BoxObjectProperty -Object $networkObj -Name 'allowedDomains' -Value ([ref]$allowedDomainsVal)) -and $null -ne $allowedDomainsVal) {
+        $validDomainPresets = @('llm-apis', 'github', 'npm', 'pypi', 'apt')
+        $domainLabelPattern = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+        $multiLabelDomainPattern = "^${domainLabelPattern}(?:\.${domainLabelPattern})+$"
         foreach ($dom in @($allowedDomainsVal)) {
-            if ($dom -isnot [string] -or -not $dom -or $dom -match '\s') {
-                throw "Invalid network.allowedDomains entry '$dom'."
+            $isValidDomain = $false
+            if ($dom -is [string] -and -not [string]::IsNullOrWhiteSpace($dom) -and $dom -notmatch '[\s/@?#:\\]') {
+                if ($dom.ToLowerInvariant() -in $validDomainPresets) {
+                    $isValidDomain = $true
+                } else {
+                    $hostPart = if ($dom.StartsWith('*.')) { $dom.Substring(2) } else { $dom }
+                    $isValidDomain = ($hostPart -match $multiLabelDomainPattern)
+                }
+            }
+            if (-not $isValidDomain) {
+                throw "Invalid network.allowedDomains entry '$dom'. Expected a preset ($($validDomainPresets -join ', ')), a bare hostname (e.g. 'api.github.com'), or a wildcard subdomain (e.g. '*.anthropic.com') without URL schemes, paths, or ports."
             }
         }
     }
