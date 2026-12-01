@@ -1652,7 +1652,7 @@ switch ($Command) {
                     return
                 }
             }
-            Invoke-Init -Config $cfg -SaveGolden:($Full -or $SaveGolden)
+            Invoke-Init -Config $cfg -SaveGolden:$SaveGolden
         }
     }
     'destroy' {
