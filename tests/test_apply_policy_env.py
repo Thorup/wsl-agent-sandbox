@@ -540,5 +540,141 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
         self.assertEqual(calls, ["open=1", "open=0"])
 
 
+@unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
+class TestEgressProxyPortSecurity(unittest.TestCase):
+    _PROC_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+    @staticmethod
+    def _proc_row(ip_hex: str, port: int, state_hex: str, uid: int, inode: int, slot: int = 0) -> str:
+        return (
+            f"  {slot:2d}: {ip_hex}:{port:04X} 00000000:0000 {state_hex} "
+            f"00000000:00000000 00:00000000 00000000 {uid:5d} 0 {inode} 1 0000000000000000 100 0 0 10 0\n"
+        )
+
+    @staticmethod
+    def _loopback_v4_hex() -> str:
+        import sys
+        return f"{int.from_bytes(b'\x7f\x00\x00\x01', sys.byteorder):08X}"
+
+    def _run_port_helper(
+        self,
+        action: str,
+        port: int,
+        tcp_rows: list[str],
+        tcp6_rows: list[str] | None = None,
+        systemctl_active: bool = True,
+        proc_root: str | None = None,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tcp_path = os.path.join(tmpdir, "tcp")
+            tcp6_path = os.path.join(tmpdir, "tcp6")
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            os.makedirs(mock_bin, exist_ok=True)
+            if proc_root is None:
+                proc_root = os.path.join(tmpdir, "proc")
+                os.makedirs(proc_root, exist_ok=True)
+
+            with open(tcp_path, "w", encoding="utf-8") as f:
+                f.write(self._PROC_HEADER + "".join(tcp_rows))
+            with open(tcp6_path, "w", encoding="utf-8") as f:
+                f.write(self._PROC_HEADER + "".join(tcp6_rows or []))
+
+            mock_ctl = os.path.join(mock_bin, "systemctl")
+            with open(mock_ctl, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'if [[ "${{1:-}}" == "is-active" ]]; then exit {0 if systemctl_active else 3}; fi\n'
+                    "exit 0\n"
+                )
+            os.chmod(mock_ctl, 0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["BOX_PROC_NET_TCP"] = tcp_path
+            env["BOX_PROC_NET_TCP6"] = tcp6_path
+            env["BOX_PROC_ROOT"] = proc_root
+            env["BOX_PROXY_VERIFY_TIMEOUT"] = "0.1"
+
+            cmd = f'source "{APPLY_POLICY_SH}" && ensure_egress_proxy_port "{action}" "{port}" "egress-proxy.service"'
+            return subprocess.run(["bash", "-c", cmd], env=env, text=True, capture_output=True)
+
+    def test_clear_squatters_ignores_root_and_rejects_persistent_nonroot(self):
+        lo_hex = self._loopback_v4_hex()
+
+        # Root (uid=0) listener on target port is allowed cleanly
+        res_root = self._run_port_helper("clear-squatters", 3128, [self._proc_row(lo_hex, 3128, "0A", 0, 1001)])
+        self.assertEqual(res_root.returncode, 0, res_root.stderr)
+
+        # Established (01) non-root socket on target port or listener on another port is ignored
+        res_other = self._run_port_helper(
+            "clear-squatters",
+            3128,
+            [
+                self._proc_row(lo_hex, 3128, "01", 26040, 1002, slot=0),
+                self._proc_row(lo_hex, 3129, "0A", 26040, 1003, slot=1),
+            ],
+        )
+        self.assertEqual(res_other.returncode, 0, res_other.stderr)
+
+        # Persistent non-root listeners on 127.0.0.1, 0.0.0.0, or IPv6 :: must fail loudly
+        for family, rows_v4, rows_v6 in (
+            ("ipv4-loopback", [self._proc_row(lo_hex, 3128, "0A", 26040, 2001)], []),
+            ("ipv4-wildcard", [self._proc_row("00000000", 3128, "0A", 26040, 2002)], []),
+            ("ipv6-wildcard", [], [self._proc_row("0" * 32, 3128, "0A", 26040, 2003)]),
+        ):
+            res_bad = self._run_port_helper("clear-squatters", 3128, rows_v4, tcp6_rows=rows_v6)
+            self.assertNotEqual(res_bad.returncode, 0, f"Expected failure for {family}")
+            self.assertIn("SECURITY ERROR: non-root process (uid=26040) is squatting on 127.0.0.1:3128", res_bad.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX /proc symlink kill semantics required")
+    def test_clear_squatters_kills_process_owning_listening_socket_inode(self):
+        import signal
+        import sys
+
+        with tempfile.TemporaryDirectory() as fake_proc:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                fd_dir = os.path.join(fake_proc, str(child.pid), "fd")
+                os.makedirs(fd_dir, exist_ok=True)
+                os.symlink("socket:[999001]", os.path.join(fd_dir, "3"))
+
+                res = self._run_port_helper(
+                    "clear-squatters",
+                    30900,
+                    [self._proc_row(self._loopback_v4_hex(), 30900, "0A", 26100, 999001)],
+                    proc_root=fake_proc,
+                )
+                rc = child.wait(timeout=2)
+                self.assertEqual(rc, -signal.SIGKILL, f"Expected SIGKILL on squatter PID {child.pid}, got {rc}")
+                self.assertNotEqual(res.returncode, 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_verify_root_bind_checks_loopback_uid_zero_and_active_service(self):
+        lo_hex = self._loopback_v4_hex()
+
+        # Passes when systemctl is active and 127.0.0.1:<port> is bound by uid=0
+        res_ok = self._run_port_helper(
+            "verify-root-bind",
+            30900,
+            [self._proc_row(lo_hex, 30900, "0A", 0, 3001)],
+            systemctl_active=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+        # Fails if bound by non-root uid, wrong address (0.0.0.0), missing listener, or inactive service
+        for label, rows, active in (
+            ("non-root-uid", [self._proc_row(lo_hex, 30900, "0A", 26100, 3002)], True),
+            ("wildcard-not-loopback", [self._proc_row("00000000", 30900, "0A", 0, 3003)], True),
+            ("no-listener", [], True),
+            ("service-inactive", [self._proc_row(lo_hex, 30900, "0A", 0, 3004)], False),
+        ):
+            res_fail = self._run_port_helper("verify-root-bind", 30900, rows, systemctl_active=active)
+            self.assertEqual(res_fail.returncode, 1, f"Expected failure for {label}")
+            self.assertIn("failed to bind 127.0.0.1:30900 as root", res_fail.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
