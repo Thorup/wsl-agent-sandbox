@@ -69,7 +69,7 @@ Assert-Throws "Rejects agentUser.uid = 1000 (collision with other distros)" {
     $c = Copy-Config $baseCfg
     $c.agentUser.uid = 1000
     Assert-BoxConfigValid -Config $c
-} 'between 10000 and 60000'
+} 'between 23000 and 27948'
 
 # Reject mounting entire C:\ drive
 Assert-Throws "Rejects sharing entire Windows C:\ drive root" {
@@ -234,7 +234,7 @@ try {
     [System.IO.File]::WriteAllText($localFile, (@{ agentUser = @{ uid = 1000 } } | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
     Assert-Throws "Rejects invalid agentUser.uid introduced via box.local.json" {
         Read-BoxConfig -ConfigPath $baseFile | Out-Null
-    } 'between 10000 and 60000'
+    } 'between 23000 and 27948'
 
     # Finding 1: Hashtable input to Merge-BoxConfigObject must not leak .Keys/.Values/.Count
     $htMerged = Merge-BoxConfigObject -Base $baseCfg -Override @{ packages = @{ installKubectl = $true }; customSection = @{ enabled = $true } }
@@ -961,18 +961,73 @@ foreach ($u in 26100..26998) {
 Assert-True "All profile UIDs 26100..26998 resolve unique non-colliding proxy ports" $allProfilePortsUnique
 Assert-True "All profile UIDs 26100..26998 resolve proxy ports < 32768" $allProfilePortsBelowEphemeral
 
-$customPorts = Get-DeterministicProxyPorts -Uid 15001
-Assert-True "Custom UID 15001 resolves valid proxy port pair in 29100..29999 (< 32768)" ($customPorts.EgressPort -ge 29100 -and $customPorts.CredentialPort -eq ($customPorts.EgressPort + 1) -and $customPorts.CredentialPort -le 29999)
-
+$seenAllPorts = @{}
+$allSupportedPortsValid = $true
+$allSupportedPortsUnique = $true
 $commonDevPorts = @(3000, 3306, 5432, 6379, 8080, 9200, 11434, 15672, 16686, 18080, 19092, 26257, 27017, 28015, 30000)
 $devPortsUnblocked = $true
-foreach ($dp in $commonDevPorts) {
-    if ($dp -in @(3128, 3129) -or ($dp -ge 29100 -and $dp -le 29999) -or ($dp -ge 30900 -and $dp -le 32697)) {
+foreach ($u in 23000..27948) {
+    $pp = Get-DeterministicProxyPorts -Uid $u
+    if ($pp.EgressPort -lt 1024 -or $pp.CredentialPort -ge 32768 -or $pp.CredentialPort -ne ($pp.EgressPort + 1)) {
+        $allSupportedPortsValid = $false
+        break
+    }
+    if ($seenAllPorts.ContainsKey($pp.EgressPort) -or $seenAllPorts.ContainsKey($pp.CredentialPort)) {
+        $allSupportedPortsUnique = $false
+        break
+    }
+    if ($pp.EgressPort -in $commonDevPorts -or $pp.CredentialPort -in $commonDevPorts) {
         $devPortsUnblocked = $false
         break
     }
+    $seenAllPorts[$pp.EgressPort] = $true
+    $seenAllPorts[$pp.CredentialPort] = $true
 }
+Assert-True "All supported UIDs 23000..27948 resolve valid ports in 1024..32767" $allSupportedPortsValid
+Assert-True "All supported UIDs 23000..27948 map 1:1 with zero port collisions" $allSupportedPortsUnique
 Assert-True "Reserved proxy port ranges leave common localhost DB/broker/NodePort ports unblocked" $devPortsUnblocked
+
+foreach ($badUid in @(1000, 15001, 22999, 27949)) {
+    Assert-Throws "Get-DeterministicProxyPorts rejects out-of-range UID $badUid" {
+        Get-DeterministicProxyPorts -Uid $badUid
+    } 'between 23000 and 27948'
+}
+
+# Offline Assert-NoCrossDistroCollision checks
+$origGetDistros = ${function:Get-WslDistroList}
+$origReadDistroPolicy = ${function:Read-WslDistroPolicyJson}
+try {
+    $script:MockDistroList = @('Ubuntu', 'docker-desktop', 'docker-desktop-data', 'wsl-agent-sandbox', 'other-sandbox')
+    $script:MockDistroPolicies = @{}
+    function Get-WslDistroList { return $script:MockDistroList }
+    function Read-WslDistroPolicyJson {
+        param([Parameter(Mandatory)][string]$DistroName)
+        if ($script:MockDistroPolicies.ContainsKey($DistroName)) {
+            return $script:MockDistroPolicies[$DistroName]
+        }
+        return $null
+    }
+
+    $selfCfg = Copy-Config $baseCfg
+
+    # Same UID in another sandbox distro throws actionable conflict naming distro, UID, ports, and -Profile hint
+    $script:MockDistroPolicies = @{
+        'docker-desktop'    = '{"agentUser":{"uid":26040}}'
+        'wsl-agent-sandbox' = '{"agentUser":{"uid":26040}}'
+        'other-sandbox'     = '{"agentUser":{"uid":26040}}'
+    }
+    Assert-Throws "Assert-NoCrossDistroCollision rejects duplicate agentUser.uid across other distros" {
+        Assert-NoCrossDistroCollision -Config $selfCfg
+    } 'other-sandbox.*26040.*3128/3129.*-Profile'
+
+    # Distinct UID in another sandbox distro (and docker-desktop/self skipped) passes
+    $script:MockDistroPolicies['other-sandbox'] = '{"agentUser":{"uid":26150}}'
+    Assert-NoCrossDistroCollision -Config $selfCfg
+    Assert-True "Assert-NoCrossDistroCollision permits distinct UIDs and ignores self/docker-desktop" $true
+} finally {
+    ${function:Get-WslDistroList} = $origGetDistros
+    ${function:Read-WslDistroPolicyJson} = $origReadDistroPolicy
+}
 
 # Register-WindowsTerminalProfile with -BoxScriptPath and -ProfileName
 $tmpBoxWtDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-wt-box-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))

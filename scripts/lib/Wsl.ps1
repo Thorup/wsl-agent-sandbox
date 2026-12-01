@@ -26,6 +26,63 @@ function Test-WslDistroExists {
     return ($list -contains $DistroName)
 }
 
+function Read-WslDistroPolicyJson {
+    param([Parameter(Mandatory)][string]$DistroName)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & wsl.exe -d $DistroName -u root -- sh -c 'cat /etc/wsl-agent-sandbox/policy.json 2>/dev/null' 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return $null
+        }
+        return ($raw | Out-String).Trim()
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Assert-NoCrossDistroCollision {
+    param([Parameter(Mandatory)]$Config)
+    $selfDistro = [string]$Config.distroName
+    $selfUid = [int]$Config.agentUser.uid
+    $selfPorts = Get-DeterministicProxyPorts -Uid $selfUid
+    $selfPortSet = @($selfPorts.EgressPort, $selfPorts.CredentialPort)
+
+    foreach ($d in @(Get-WslDistroList)) {
+        if ([string]::IsNullOrWhiteSpace($d) -or $d -eq $selfDistro -or $d -like 'docker-desktop*') {
+            continue
+        }
+        $rawPolicy = Read-WslDistroPolicyJson -DistroName $d
+        if ([string]::IsNullOrWhiteSpace($rawPolicy)) {
+            continue
+        }
+        $otherPolicy = $null
+        try {
+            $otherPolicy = $rawPolicy | ConvertFrom-Json
+        } catch {
+            continue
+        }
+        $otherAgentUser = $null
+        $otherUidVal = $null
+        if (-not (Read-BoxObjectProperty -Object $otherPolicy -Name 'agentUser' -Value ([ref]$otherAgentUser)) -or $null -eq $otherAgentUser -or
+            -not (Read-BoxObjectProperty -Object $otherAgentUser -Name 'uid' -Value ([ref]$otherUidVal)) -or $null -eq $otherUidVal) {
+            continue
+        }
+        $otherUid = [int]$otherUidVal
+        if ($otherUid -eq $selfUid) {
+            throw "Cross-distro collision detected: WSL distro '$d' already uses agentUser.uid=$otherUid (ports $($selfPorts.EgressPort)/$($selfPorts.CredentialPort)). Use '-Profile <name>' or assign a distinct agentUser.uid (23000..27948) in box.local.json."
+        }
+        try {
+            $otherPorts = Get-DeterministicProxyPorts -Uid $otherUid
+        } catch {
+            continue
+        }
+        if ($otherPorts.EgressPort -in $selfPortSet -or $otherPorts.CredentialPort -in $selfPortSet) {
+            throw "Cross-distro proxy port collision detected: WSL distro '$d' (agentUser.uid=$otherUid) uses ports $($otherPorts.EgressPort)/$($otherPorts.CredentialPort), overlapping '$selfDistro' (uid=$selfUid, ports $($selfPorts.EgressPort)/$($selfPorts.CredentialPort)). Use '-Profile <name>' or pick a distinct agentUser.uid in box.local.json."
+        }
+    }
+}
+
 function Invoke-WslRootBash {
     param(
         [Parameter(Mandatory)][string]$DistroName,

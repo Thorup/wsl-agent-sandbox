@@ -341,6 +341,8 @@ function Invoke-Init {
         return
     }
 
+    Assert-NoCrossDistroCollision -Config $Config
+
     $imagePath = Resolve-UbuntuWslImage -Config $Config -RepoRoot $StateRoot
 
     if (-not (Test-Path -LiteralPath $installDir)) {
@@ -446,6 +448,7 @@ function Invoke-Apply {
     if (-not (Test-WslDistroExists -DistroName $distro)) {
         throw "Distro '$distro' does not exist. Run '.\box.ps1 init' first."
     }
+    Assert-NoCrossDistroCollision -Config $Config
     Write-Host "[apply] Pushing updated policy & scripts to '$distro'..."
     if (Test-ShouldConfigureIdeRemoteWsl -Config $Config) {
         [void](Sync-IdeWslScriptlessStartup)

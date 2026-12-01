@@ -88,7 +88,7 @@ class TestApplyPolicyEnv(unittest.TestCase):
         self.assertIn(f'no_proxy="{expected}"', env_file)
 
     def test_allowlist_uses_deterministic_per_uid_egress_proxy_port(self):
-        for uid, expected_port in ((26040, 3128), (26100, 30900), (27005, 29410)):
+        for uid, expected_port in ((26040, 3128), (26050, 25200), (26100, 30900), (27005, 28112)):
             policy = {
                 "agentUser": {"name": "agent", "uid": uid, "gid": uid},
                 "network": {"egressMode": "allowlist", "allowedHostPorts": []},
@@ -98,6 +98,22 @@ class TestApplyPolicyEnv(unittest.TestCase):
             self.assertIn(f'export https_proxy="http://127.0.0.1:{expected_port}"', profile)
             self.assertIn(f'HTTP_PROXY="http://127.0.0.1:{expected_port}"', env_file)
             self.assertIn(f'https_proxy="http://127.0.0.1:{expected_port}"', env_file)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_policy = os.path.join(tmpdir, "bad.json")
+            with open(bad_policy, "w", encoding="utf-8") as f:
+                json.dump({"agentUser": {"name": "agent", "uid": 22999, "gid": 22999}}, f)
+            bad_res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source "{APPLY_POLICY_SH}" && render_agent_env "{bad_policy}" "{tmpdir}/h.txt" "{tmpdir}/p.sh" "{tmpdir}/e"',
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("must be between 23000 and 27948", bad_res.stderr)
 
 
 @unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
