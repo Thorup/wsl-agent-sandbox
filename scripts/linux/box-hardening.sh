@@ -550,7 +550,31 @@ def ensure_bind_prefix_dir(p_clean, agent_home, agent_uid, agent_gid, root_prefi
     fd = open_pinned_bind_prefix_dir(p_clean, agent_home, agent_uid, agent_gid, root_prefix=root_prefix)
     os.close(fd)
 
+def build_drvfs_mount_opts(mode, uid, gid):
+    """Build hardened DrvFs mount options including nosuid,nodev (plus noexec for ro)."""
+    if mode not in ("ro", "rw"):
+        raise ValueError(f"Invalid mode {mode}")
+    opts = f"{mode},uid={uid},gid={gid},umask=022,metadata,nosuid,nodev"
+    if mode == "ro":
+        opts += ",noexec"
+    return opts
+
+def sync_mount_errors(mount_errors, path="/run/box-root/mount-errors"):
+    """Persist failed sharedFolders mount details (0600) or clear stale error state."""
+    if not mount_errors:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for err in mount_errors:
+            f.write(err.rstrip("\n") + "\n")
+    os.chmod(path, 0o600)
+
 # --- A. Allowlisted Windows shared folders under /shared/<name> ---
+mount_errors = []
 shared_root = "/shared"
 os.makedirs(shared_root, mode=0o755, exist_ok=True)
 os.chown(shared_root, 0, 0)
@@ -585,12 +609,13 @@ for name, sf in desired_shares.items():
     if is_mountpoint(mp):
         run(["mount", "--make-rprivate", mp], check=False)
         run(["umount", "-l", mp], check=False)
-    opts = f"{mode},uid={agent_uid},gid={agent_gid},umask=022,metadata"
-    if mode == "ro":
-        opts += ",noexec"
+    opts = build_drvfs_mount_opts(mode, agent_uid, agent_gid)
     res = run(["mount", "-t", "drvfs", win_path, mp, "-o", opts], check=False)
     if res.returncode != 0:
-        print(f"[box-hardening] WARNING: failed mounting {win_path} -> {mp}: {res.stderr.strip()}", file=sys.stderr)
+        detail = res.stderr.strip() or f"exit code {res.returncode}"
+        msg = f"Failed mounting {win_path} -> {mp} ({mode}): {detail}"
+        print(f"[box-hardening] ERROR: {msg}", file=sys.stderr)
+        mount_errors.append(msg)
     else:
         print(f"[box-hardening] Mounted {win_path} -> {mp} ({mode})")
 
@@ -676,6 +701,10 @@ try:
                     "daemonPrefix": mirror_daemon,
                     "readOnly": sf.get("mode", "ro") == "ro",
                 })
+            else:
+                msg = f"Skipping allowDockerBind mirror for '{name}' because {guest_dir} is not mounted."
+                print(f"[box-hardening] ERROR: {msg}", file=sys.stderr)
+                mount_errors.append(msg)
 
         # Clean stale shared mirrors
         for entry in os.listdir(shared_mirror_dir):
@@ -702,6 +731,7 @@ finally:
             os.close(pinned_fd)
         except OSError:
             pass
+    sync_mount_errors(mount_errors)
 
 docker_cfg = policy.get("docker", {})
 force_internal = bool(docker_cfg.get("forceInternalNetwork", False))
