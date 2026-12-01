@@ -370,12 +370,16 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             "credentialProxyPort": 3129,
             "expectedTools": ["python3"],
         }
-        # Allow nc for 1.1.1.1:53 so dig also executes and rejects DNS cleanly, proving both probes ran.
+        # Simulate BIND 9.18+ behavior where failed/blocked dig writes ';;' diagnostics to stdout.
         nc_script = (
             'if [[ "$*" == *"1.1.1.1 53"* ]]; then exit 0; fi\n'
             "exit 1\n"
         )
-        dig_script = "exit 1\n"
+        dig_script = (
+            'echo ";; communications error to 127.0.0.1#53: timed out"\n'
+            'echo ";; no servers could be reached"\n'
+            "exit 0\n"
+        )
         curl_script = (
             'url="${*: -1}"\n'
             'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
@@ -389,11 +393,14 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         proc, nc_calls, dig_calls, curl_calls = self._run_verify_script(policy, nc_script, dig_script, curl_script)
         self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
         self.assertIn("[PASS] Direct external DNS blocked in allowlist mode", proc.stdout)
+        self.assertIn("[PASS] Loopback DNS blocked in allowlist mode (127.0.0.53, 127.0.0.1)", proc.stdout)
         self.assertIn("[PASS] Egress allowlist proxy blocked non-allowlisted domain (HTTP 403)", proc.stdout)
         self.assertIn("[PASS] Allowlisted egress works via proxy (https://github.com)", proc.stdout)
         self.assertIn("FAIL=0", proc.stdout)
         self.assertTrue(any("1.1.1.1 53" in c for c in nc_calls), nc_calls)
         self.assertTrue(any("@1.1.1.1 example.com" in c for c in dig_calls), dig_calls)
+        self.assertTrue(any("@127.0.0.53 example.com" in c for c in dig_calls), dig_calls)
+        self.assertTrue(any("@127.0.0.1 example.com" in c for c in dig_calls), dig_calls)
         self.assertTrue(any("https://github.com" in c for c in curl_calls), curl_calls)
 
     def test_allowlist_direct_dns_bypass_fails_whole_script(self):
@@ -405,11 +412,12 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             "egressProxyPort": 3128,
             "expectedTools": ["python3"],
         }
-        nc_script = (
-            'if [[ "$*" == *"1.1.1.1 53"* ]]; then exit 0; fi\n'
-            "exit 1\n"
+        # Even if nc -z -u returns non-zero, an external DNS resolution from dig must fail.
+        nc_script = "exit 1\n"
+        dig_script = (
+            'if [[ "$*" == *"@1.1.1.1 "* ]]; then echo "93.184.216.34"; exit 0; fi\n'
+            "exit 9\n"
         )
-        dig_script = 'echo "93.184.216.34"\nexit 0\n'
         curl_script = (
             'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
             'printf "403"; exit 0\n'
@@ -418,7 +426,32 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("[FAIL] Direct external DNS query bypassed allowlist firewall!", proc.stdout)
         self.assertIn("FAIL=1", proc.stdout)
-        self.assertEqual(len(dig_calls), 1)
+        self.assertTrue(any("@1.1.1.1 example.com" in c for c in dig_calls), dig_calls)
+
+    def test_allowlist_loopback_dns_bypass_fails_whole_script(self):
+        policy = {
+            "egressMode": "allowlist",
+            "blockHostAndLan": True,
+            "dockerEnabled": False,
+            "allowedDomains": [],
+            "egressProxyPort": 3128,
+            "expectedTools": ["python3"],
+        }
+        nc_script = "exit 1\n"
+        curl_script = (
+            'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
+            'printf "403"; exit 0\n'
+        )
+        for lo_ns in ("127.0.0.53", "127.0.0.1"):
+            dig_script = (
+                f'if [[ "$*" == *"@{lo_ns} "* ]]; then echo "93.184.216.34"; exit 0; fi\n'
+                "exit 9\n"
+            )
+            proc, _, dig_calls, _ = self._run_verify_script(policy, nc_script, dig_script, curl_script)
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn(f"[FAIL] Loopback DNS query via {lo_ns}:53 bypassed allowlist firewall!", proc.stdout)
+            self.assertIn("FAIL=1", proc.stdout)
+            self.assertTrue(any(f"@{lo_ns} example.com" in c for c in dig_calls), dig_calls)
 
     def test_allowlist_proxy_probe_failures_return_nonzero(self):
         policy = {

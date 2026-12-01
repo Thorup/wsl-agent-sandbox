@@ -161,6 +161,10 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         nft = self._render_nft(maintenance_open=False)
         self.assertNotIn("udp dport 53 accept", nft)
         self.assertNotIn("tcp dport 53 accept", nft)
+        self.assertIn('oifname "lo" udp dport 53 drop', nft)
+        self.assertIn('oifname "lo" tcp dport 53 drop', nft)
+        self.assertLess(nft.index('oifname "lo" udp dport 53 drop'), nft.index('oifname "lo" accept'))
+        self.assertLess(nft.index('oifname "lo" tcp dport 53 drop'), nft.index('oifname "lo" accept'))
         self.assertIn('oifname "loopback0" drop', nft)
         self.assertIn("172.24.160.1", nft)
         self.assertIn("\n        drop\n", nft)
@@ -169,6 +173,8 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
         nft = self._render_nft(maintenance_open=True)
         self.assertIn("ip daddr { 10.255.255.254 } udp dport 53 accept", nft)
         self.assertIn("ip daddr { 10.255.255.254 } tcp dport 53 accept", nft)
+        self.assertNotIn('oifname "lo" udp dport 53', nft)
+        self.assertNotIn('oifname "lo" tcp dport 53', nft)
         self.assertIn('oifname "loopback0" drop', nft)
         self.assertIn("172.24.160.1", nft)
         self.assertIn("10.0.0.0/8", nft)
@@ -191,6 +197,12 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
                 path_prefix=mock_bin,
             )
             self.assertIn("    chain log_and_drop {", nft_text)
+            self.assertIn('        oifname "lo" udp dport 53 jump log_and_drop', nft_text)
+            self.assertIn('        oifname "lo" tcp dport 53 jump log_and_drop', nft_text)
+            self.assertLess(
+                nft_text.index('oifname "lo" tcp dport 53 jump log_and_drop'),
+                nft_text.index('oifname "lo" accept'),
+            )
             self.assertIn("        jump log_and_drop", nft_text)
             self.assertLess(nft_text.index("chain log_and_drop {"), nft_text.index("chain output {"))
 

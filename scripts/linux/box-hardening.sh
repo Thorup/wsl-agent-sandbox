@@ -299,13 +299,19 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
             lines.append(f"        ip6 daddr ::1 udp dport {{ {ports} }} meta mark set {SHARED_MARK_HEX} accept")
         lines.append("    }")
 
+    drop_action = "jump log_and_drop" if log_drops else "drop"
+
     lines.extend([
         "    chain output {",
         "        type filter hook output priority 0; policy accept;",
         f"        meta skuid != {agent_uid} accept",
         "        ct state established,related accept",
-        '        oifname "lo" accept',
     ])
+    if egress_mode == "allowlist" and not maintenance_egress_open:
+        # Block loopback DNS exfiltration (e.g. systemd-resolved on 127.0.0.53/54:53) before allowing loopback proxies.
+        lines.append(f'        oifname "lo" udp dport 53 {drop_action}')
+        lines.append(f'        oifname "lo" tcp dport 53 {drop_action}')
+    lines.append('        oifname "lo" accept')
 
     if egress_mode != "allowlist" or maintenance_egress_open:
         if dns_v4:
@@ -331,7 +337,6 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
             lines.append(f"        ip daddr {{ {hosts} }} udp dport {{ {ports} }} accept")
 
     if block_host_and_lan:
-        drop_action = "jump log_and_drop" if log_drops else "drop"
         lines.append(f'        oifname "loopback0" {drop_action}')
         if host_v4:
             hosts = ", ".join(sorted(host_v4))
@@ -346,7 +351,6 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
             cidrs = ", ".join(sorted(set(blocked_v6)))
             lines.append(f"        ip6 daddr {{ {cidrs} }} {drop_action}")
 
-    drop_action = "jump log_and_drop" if log_drops else "drop"
     if egress_mode == "allowlist" and not maintenance_egress_open:
         # Loopback (127.0.0.1:3128 egress-proxy) is already permitted above via 'oifname "lo" accept'.
         lines.append(f"        {drop_action}")
