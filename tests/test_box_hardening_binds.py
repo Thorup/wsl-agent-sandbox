@@ -112,6 +112,7 @@ class TestBoxHardeningBinds(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.helpers["validate_bind_prefix"](bad)
 
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "getuid"), "POSIX uid/gid and symlink semantics required")
     def test_ensure_bind_prefix_dir_creates_dirs_and_blocks_symlinks(self):
         ensure_dir = self.helpers["ensure_bind_prefix_dir"]
         uid, gid = os.getuid(), os.getgid()

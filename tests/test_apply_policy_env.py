@@ -278,7 +278,13 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
 
 @unittest.skipIf(shutil.which("bash") is None, "bash executable is required")
 class TestApplyPolicyExitTrap(unittest.TestCase):
-    def _run_main_with_stubs(self, fail_install_tools: bool = False, policy: dict | None = None, dpkg_fail_on_empty: bool = False):
+    def _run_main_with_stubs(
+        self,
+        fail_install_tools: bool = False,
+        policy: dict | None = None,
+        dpkg_fail_on_empty: bool = False,
+        host_ips_text: str = "",
+    ):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_path = os.path.join(tmpdir, "policy.json")
             host_ips_path = os.path.join(tmpdir, "host_ips.txt")
@@ -296,7 +302,7 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
             with open(policy_path, "w", encoding="utf-8") as f:
                 json.dump(policy, f)
             with open(host_ips_path, "w", encoding="utf-8") as f:
-                f.write("")
+                f.write(host_ips_text)
 
             with open(hardening_stub, "w", encoding="utf-8") as f:
                 f.write(f'#!/usr/bin/env bash\necho "open=${{BOX_MAINTENANCE_EGRESS_OPEN:-0}}" >> "{hardening_log}"\n')
@@ -320,7 +326,7 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
                 content = f.read()
             content = (
                 content.replace("/etc/wsl-agent-sandbox/policy.json", policy_path)
-                .replace("/etc/wsl-agent-sandbox/host-ips.txt", host_ips_path)
+                .replace("/etc/wsl-agent-sandbox/host_ips.txt", host_ips_path)
                 .replace("/etc/profile.d/99-agent-box.sh", profile_path)
                 .replace("/etc/environment", env_path)
                 .replace("/usr/local/sbin/box-hardening.sh", hardening_stub)
@@ -336,6 +342,14 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
             res = subprocess.run(["bash", script_copy], env=env, text=True, capture_output=True)
             with open(hardening_log, encoding="utf-8") as f:
                 calls = f.read().splitlines()
+            self._last_profile_text = ""
+            self._last_env_text = ""
+            if os.path.isfile(profile_path):
+                with open(profile_path, encoding="utf-8") as f:
+                    self._last_profile_text = f.read()
+            if os.path.isfile(env_path):
+                with open(env_path, encoding="utf-8") as f:
+                    self._last_env_text = f.read()
             return res, calls
 
     def test_main_exits_zero_without_unbound_variable_in_exit_trap(self):
@@ -361,6 +375,21 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
             self.assertNotIn("KeyError", res.stderr)
             self.assertNotIn("AttributeError", res.stderr)
             self.assertEqual(calls, ["open=1", "open=0"])
+
+    def test_main_reads_substituted_host_ips_txt_into_no_proxy(self):
+        policy = {
+            "packages": {"apt": []},
+            "docker": {"enabled": False},
+            "network": {
+                "egressMode": "allowlist",
+                "allowedHostPorts": [{"port": 11434, "protocol": "tcp"}],
+            },
+        }
+        res, calls = self._run_main_with_stubs(policy=policy, host_ips_text="192.0.2.55\n")
+        self.assertEqual(res.returncode, 0, f"stderr: {res.stderr}")
+        self.assertEqual(calls, ["open=1", "open=0"])
+        self.assertIn("192.0.2.55", self._last_profile_text)
+        self.assertIn("192.0.2.55", self._last_env_text)
 
 
 if __name__ == "__main__":

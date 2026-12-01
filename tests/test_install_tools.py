@@ -26,8 +26,14 @@ def _extract_bash_function(script_text: str, name: str) -> str:
 
 
 class TestDotnetChannelsSchema(unittest.TestCase):
-    @unittest.skipIf(jsonschema is None, "jsonschema package not installed")
     def test_schema_validates_dotnet_channels(self):
+        if jsonschema is None:
+            if os.environ.get("WSL_BOX_ALLOW_NO_JSONSCHEMA") == "1":
+                self.skipTest("jsonschema package not installed (WSL_BOX_ALLOW_NO_JSONSCHEMA=1)")
+            self.fail(
+                "jsonschema package is required (install via 'pip install jsonschema', "
+                "or set WSL_BOX_ALLOW_NO_JSONSCHEMA=1 for minimal environments)"
+            )
         with open(SCHEMA_PATH, encoding="utf-8") as f:
             schema = json.load(f)
         with open(os.path.join(REPO_ROOT, "box.json"), encoding="utf-8") as f:

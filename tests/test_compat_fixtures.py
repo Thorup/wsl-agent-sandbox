@@ -18,9 +18,20 @@ check_schema_compat = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_schema_compat)
 
 
+def _require_jsonschema(test_case: unittest.TestCase) -> None:
+    if jsonschema is not None:
+        return
+    if os.environ.get("WSL_BOX_ALLOW_NO_JSONSCHEMA") == "1":
+        test_case.skipTest("jsonschema package not installed (WSL_BOX_ALLOW_NO_JSONSCHEMA=1)")
+    test_case.fail(
+        "jsonschema package is required (install via 'pip install jsonschema', "
+        "or set WSL_BOX_ALLOW_NO_JSONSCHEMA=1 for minimal environments)"
+    )
+
+
 class TestCompatFixturesAndSchemaGuard(unittest.TestCase):
-    @unittest.skipIf(jsonschema is None, "jsonschema package not installed")
     def test_golden_legacy_fixtures_validate_against_current_schemas(self):
+        _require_jsonschema(self)
         compat_dir = os.path.join(REPO_ROOT, "tests", "fixtures", "compat")
         box_fixtures = sorted(glob.glob(os.path.join(compat_dir, "box-*.json")))
         secrets_fixtures = sorted(glob.glob(os.path.join(compat_dir, "secrets-*.json")))
@@ -267,8 +278,8 @@ class TestCompatFixturesAndSchemaGuard(unittest.TestCase):
         }
         self.assertEqual(check_schema_compat.find_breaking_changes(old, new), [])
 
-    @unittest.skipIf(jsonschema is None, "jsonschema package not installed")
     def test_box_schema_rejects_unknown_keys_and_validates_presets(self):
+        _require_jsonschema(self)
         def merge_box_config(base, override):
             merged = copy.deepcopy(base)
             for key, val in override.items():

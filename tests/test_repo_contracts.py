@@ -99,8 +99,14 @@ class TestRepoContracts(unittest.TestCase):
                 f"Expected {key} upgrade marker {marker!r} in scripts/linux/upgrade-tools.sh",
             )
 
-    @unittest.skipIf(jsonschema is None, "jsonschema package not installed")
     def test_box_example_validates_against_schema_and_safe_binds(self):
+        if jsonschema is None:
+            if os.environ.get("WSL_BOX_ALLOW_NO_JSONSCHEMA") == "1":
+                self.skipTest("jsonschema package not installed (WSL_BOX_ALLOW_NO_JSONSCHEMA=1)")
+            self.fail(
+                "jsonschema package is required (install via 'pip install jsonschema', "
+                "or set WSL_BOX_ALLOW_NO_JSONSCHEMA=1 for minimal environments)"
+            )
         with open(os.path.join(REPO_ROOT, "box.schema.json"), encoding="utf-8") as f:
             schema = json.load(f)
         with open(os.path.join(REPO_ROOT, "box.example.json"), encoding="utf-8") as f:
