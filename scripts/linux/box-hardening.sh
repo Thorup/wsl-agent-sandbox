@@ -684,19 +684,19 @@ apt_pkgs = set(pkgs.get("apt", []) or [])
 expected_tools = ["python3"]
 if "git" in apt_pkgs:
     expected_tools.insert(0, "git")
-if pkgs.get("installDockerCli", True):
+if pkgs.get("installDockerCli", False):
     expected_tools.append("docker")
-if pkgs.get("installUv", True):
+if pkgs.get("installUv", False):
     expected_tools.append("uv")
     if pkgs.get("installAider", False):
         expected_tools.append("aider")
-if pkgs.get("installNodeLts", True):
+if pkgs.get("installNodeLts", False):
     expected_tools.append("node")
-    if pkgs.get("installPnpm", True):
+    if pkgs.get("installPnpm", False):
         expected_tools.append("pnpm")
-    if pkgs.get("installGeminiCli", True):
+    if pkgs.get("installGeminiCli", False):
         expected_tools.append("gemini")
-    if pkgs.get("installClaudeCode", True):
+    if pkgs.get("installClaudeCode", False):
         expected_tools.append("claude")
     if pkgs.get("installCodexCli", False):
         expected_tools.append("codex")
@@ -739,7 +739,7 @@ verify_policy = {
     "egressMode": policy.get("network", {}).get("egressMode", "open"),
     "allowedDomains": policy.get("network", {}).get("allowedDomains", []),
     "expectedTools": expected_tools,
-    "checkDockerCompose": bool(pkgs.get("installDockerCli", True)),
+    "checkDockerCompose": bool(pkgs.get("installDockerCli", False)),
     "checkAzureDevopsExt": bool(pkgs.get("installAzureDevopsCli", False)),
     "egressProxyPort": deterministic_proxy_ports(agent_uid)[0],
     "credentialProxyPort": deterministic_proxy_ports(agent_uid)[1],

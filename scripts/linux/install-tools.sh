@@ -81,12 +81,12 @@ resolve_helm_latest_version() {
   fetch_github_latest_json "helm/helm" | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])"
 }
 
-INSTALL_DOCKER_CLI="$(flag installDockerCli True)"
-INSTALL_UV="$(flag installUv True)"
-INSTALL_NODE="$(flag installNodeLts True)"
-INSTALL_PNPM="$(flag installPnpm True)"
-INSTALL_GEMINI="$(flag installGeminiCli True)"
-INSTALL_CLAUDE="$(flag installClaudeCode True)"
+INSTALL_DOCKER_CLI="$(flag installDockerCli False)"
+INSTALL_UV="$(flag installUv False)"
+INSTALL_NODE="$(flag installNodeLts False)"
+INSTALL_PNPM="$(flag installPnpm False)"
+INSTALL_GEMINI="$(flag installGeminiCli False)"
+INSTALL_CLAUDE="$(flag installClaudeCode False)"
 INSTALL_KUBECTL="$(flag installKubectl False)"
 INSTALL_AWS="$(flag installAwsCli False)"
 INSTALL_GCLOUD="$(flag installGcloudCli False)"

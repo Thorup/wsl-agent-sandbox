@@ -457,8 +457,8 @@ else
   if [[ -r "${VERIFY_POLICY_FILE}" ]]; then
     warn "Could not parse ${VERIFY_POLICY_FILE}; falling back to default toolchain checks"
   fi
-  EXPECTED_TOOLS=(git python3 uv node pnpm gemini claude docker)
-  CHECK_DOCKER_COMPOSE="true"
+  EXPECTED_TOOLS=(git python3)
+  CHECK_DOCKER_COMPOSE="false"
   CHECK_AZ_DEVOPS="false"
 fi
 

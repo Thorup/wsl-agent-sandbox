@@ -15,7 +15,7 @@
 - **Safe by default, zero config required:** No `/mnt/c`, no `sudo`, no Windows `.exe` interop, no clipboard/X11 sharing, and no access to your Windows host or local LAN.
 - **Real Docker, safely mediated:** Containers work normally inside the sandbox while host drive mounts, `--privileged`, and container escapes are blocked automatically.
 - **Controlled bridges on your terms:** Share a specific folder (`ro`/`rw`), open a single local port (like Ollama or `kubectl port-forward`), or push a git repo safely—and reload live with `.\box.ps1 apply`.
-- **Pre-loaded developer environment:** Ubuntu 26.04 LTS with Node, Python (`uv`), Rust, .NET, Docker CLI, cloud CLIs, and AI coding agents ready out of the box.
+- **Lean, opt-in developer environment:** Starts with a minimal Ubuntu 26.04 LTS base (`git`, `python3`, `curl`, etc.) for fast provisioning and zero-bloat isolation, with 24 opt-in toolchain toggles (`installNodeLts`, `installUv`, `installRust`, `installDotnetSdk`, `installDockerCli`, `installGeminiCli`, `installClaudeCode`, etc.) enabled in one line via `box.local.json` or starter presets.
 - **Instant clean-room resets:** Take a golden snapshot once and roll back to a fresh sandbox in seconds.
 - **Zero impact on your other WSL distros:** Never modifies `%USERPROFILE%\.wslconfig` or collides with existing distros.
 
