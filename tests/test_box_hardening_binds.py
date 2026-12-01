@@ -136,6 +136,36 @@ class TestBoxHardeningBinds(unittest.TestCase):
             # /var/tmp subpath remains allowed despite /var being disallowed
             self.assertEqual(self.helpers["validate_bind_prefix"]("/var/tmp/builds"), "/var/tmp/builds")
 
+    def test_verify_agent_identity_checks_user_uid_and_gid(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        verify = self.helpers["verify_agent_identity"]
+
+        # Exact match passes cleanly
+        verify("agent", 26040, 26040, lookup_fn=lambda _: SimpleNamespace(pw_uid=26040, pw_gid=26040))
+
+        # Missing user raises SystemExit(1) with reset guidance
+        def missing_user(_name):
+            raise KeyError("no such user")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            verify("agent", 26040, 26040, lookup_fn=missing_user)
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("does not exist in distro", err.getvalue())
+        self.assertIn("reset -Full", err.getvalue())
+
+        # UID or GID divergence fails closed with actionable reset message
+        for bad_uid, bad_gid in ((26041, 26040), (26040, 26041)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                verify("agent", 26040, 26040, lookup_fn=lambda _: SimpleNamespace(pw_uid=bad_uid, pw_gid=bad_gid))
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("does not match provisioned Linux user", err.getvalue())
+            self.assertIn("reset -Full", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
