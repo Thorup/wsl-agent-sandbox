@@ -1007,6 +1007,56 @@ try {
     }
 }
 
+# Invoke-Destroy $LASTEXITCODE guard tests
+$boxTokens = $null
+$boxParseErrors = $null
+$boxAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'box.ps1'), [ref]$boxTokens, [ref]$boxParseErrors)
+Assert-True "box.ps1 parses with zero syntax errors" ($boxParseErrors.Count -eq 0)
+
+$destroyFnAst = $boxAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Destroy'
+}, $false)
+Assert-True "Found Invoke-Destroy function AST in box.ps1" ($null -ne $destroyFnAst)
+
+$tmpDestroyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-destroy-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpDestroyDir -Force | Out-Null
+try {
+    $destroyCfg = [PSCustomObject]@{
+        distroName = 'test-destroy-distro'
+        installDir = $tmpDestroyDir
+        agentUser  = [PSCustomObject]@{ name = 'agent'; uid = 26040; gid = 26040 }
+    }
+    $harnessScript = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$StateRoot = '$($RepoRoot -replace "'", "''")'
+function Expand-BoxPath { param([string]`$RawPath, [string]`$BaseDir) return `$RawPath }
+function Test-WslDistroExists { param([string]`$DistroName) return `$true }
+function Invoke-WslRootBash { param([string]`$DistroName, [string]`$Script) }
+`$script:mockWslExitCode = 1
+function wsl.exe { `$global:LASTEXITCODE = `$script:mockWslExitCode }
+$($destroyFnAst.Extent.Text)
+"@
+    $invokeDestroyFail = {
+        param($cfgToTest, $harness)
+        $sb = [scriptblock]::Create($harness + "`nInvoke-Destroy -Config `$args[0] -Force")
+        & $sb $cfgToTest
+    }
+    Assert-Throws "Invoke-Destroy aborts before deleting installDir when wsl --unregister fails" {
+        & $invokeDestroyFail $destroyCfg $harnessScript
+    } 'failed with exit code 1'
+    Assert-True "installDir preserved after failed wsl --unregister" (Test-Path -LiteralPath $tmpDestroyDir)
+
+    $harnessSuccess = $harnessScript -replace '\$script:mockWslExitCode = 1', '$script:mockWslExitCode = 0'
+    & ([scriptblock]::Create($harnessSuccess + "`nInvoke-Destroy -Config `$args[0] -Force")) $destroyCfg
+    Assert-True "installDir removed after successful wsl --unregister" (-not (Test-Path -LiteralPath $tmpDestroyDir))
+} finally {
+    if (Test-Path -LiteralPath $tmpDestroyDir) {
+        Remove-Item -LiteralPath $tmpDestroyDir -Recurse -Force
+    }
+}
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
