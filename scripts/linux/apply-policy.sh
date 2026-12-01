@@ -156,6 +156,117 @@ EOF
   mv -f "${env_tmp}" "${env_file}"
 }
 
+ensure_egress_proxy_port() {
+  local action="$1"
+  local port="$2"
+  local service_name="${3:-egress-proxy.service}"
+  local proc_tcp="${BOX_PROC_NET_TCP:-/proc/net/tcp}"
+  local proc_tcp6="${BOX_PROC_NET_TCP6:-/proc/net/tcp6}"
+  local proc_root="${BOX_PROC_ROOT:-/proc}"
+  local verify_timeout="${BOX_PROXY_VERIFY_TIMEOUT:-3.0}"
+
+  python3 - "${action}" "${port}" "${service_name}" "${proc_tcp}" "${proc_tcp6}" "${proc_root}" "${verify_timeout}" <<'PYEOF'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+action, port_str, service_name, proc_tcp, proc_tcp6, proc_root, timeout_str = sys.argv[1:8]
+port = int(port_str)
+verify_timeout = float(timeout_str)
+proc_net_paths = (proc_tcp, proc_tcp6)
+
+
+def find_listening_sockets(target_port):
+    hex_port = f"{int(target_port):04X}"
+    found = []
+    for path in proc_net_paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            local_addr = parts[1].upper()
+            state = parts[3].upper()
+            if state == "0A" and local_addr.endswith(":" + hex_port):
+                try:
+                    found.append((local_addr, int(parts[7]), parts[9]))
+                except ValueError:
+                    pass
+    return found
+
+
+def kill_socket_inodes(inodes):
+    if not inodes:
+        return
+    targets = {f"socket:[{ino}]" for ino in inodes}
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = os.path.join(proc_root, entry, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) in targets:
+                    os.kill(int(entry), signal.SIGKILL)
+                    break
+            except OSError:
+                pass
+
+
+if action == "clear-squatters":
+    squatters = [x for x in find_listening_sockets(port) if x[1] != 0]
+    if squatters:
+        kill_socket_inodes([x[2] for x in squatters])
+        time.sleep(0.3)
+        remaining = [x for x in find_listening_sockets(port) if x[1] != 0]
+        if remaining:
+            print(
+                f"[apply-policy] SECURITY ERROR: non-root process (uid={remaining[0][1]}) is squatting on 127.0.0.1:{port}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+elif action == "verify-root-bind":
+    hex_port = f"{port:04X}"
+    loopback_hex = f"{int.from_bytes(b'\x7f\x00\x00\x01', sys.byteorder):08X}"
+    deadline = time.monotonic() + verify_timeout
+    verified = False
+    while True:
+        active = subprocess.run(["systemctl", "is-active", "--quiet", service_name], check=False).returncode == 0
+        root_listen = any(
+            addr == f"{loopback_hex}:{hex_port}" and uid == 0
+            for addr, uid, _ in find_listening_sockets(port)
+        )
+        if active and root_listen:
+            verified = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    if not verified:
+        print(
+            f"[apply-policy] ERROR: {service_name} failed to bind 127.0.0.1:{port} as root within {verify_timeout:g}s",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+else:
+    print(f"[apply-policy] ERROR: unknown egress proxy port action '{action}'", file=sys.stderr)
+    sys.exit(2)
+PYEOF
+}
+
 main() {
   if [[ "$(id -u)" -ne 0 ]]; then
     echo "[apply-policy] ERROR: must run as root" >&2
@@ -214,13 +325,26 @@ main() {
 
   DOCKER_ENABLED="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print("1" if (d.get("docker") or {}).get("enabled", True) else "0")' "${POLICY_FILE}")"
   EGRESS_MODE="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print((d.get("network") or {}).get("egressMode") or "open")' "${POLICY_FILE}")"
+  EGRESS_PORT="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+uid = int((d.get("agentUser") or {}).get("uid", 26040))
+if uid == 26040:
+    print(3128)
+elif 26100 <= uid <= 26998:
+    print(30900 + ((uid - 26100) * 2))
+else:
+    print(29100 + (((uid * 31) % 450) * 2))
+' "${POLICY_FILE}")"
 
   if pidof systemd >/dev/null 2>&1; then
     systemctl daemon-reload
     if [[ "${EGRESS_MODE}" == "allowlist" ]] && [[ -f /etc/systemd/system/egress-proxy.service ]]; then
+      ensure_egress_proxy_port clear-squatters "${EGRESS_PORT}"
       systemctl enable egress-proxy.service >/dev/null 2>&1 || true
       systemctl restart egress-proxy.service
-      log "egress-proxy.service active (allowlist mode)."
+      ensure_egress_proxy_port verify-root-bind "${EGRESS_PORT}" egress-proxy.service
+      log "egress-proxy.service active on 127.0.0.1:${EGRESS_PORT} (allowlist mode)."
     else
       systemctl stop egress-proxy.service 2>/dev/null || true
       systemctl disable egress-proxy.service >/dev/null 2>&1 || true
