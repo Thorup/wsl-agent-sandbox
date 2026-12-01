@@ -1569,8 +1569,15 @@ switch ($Command) {
         [void](Register-WindowsTerminalProfile -Config $cfg -Unregister:$Unregister -BoxScriptPath $PSCommandPath -ProfileName $ProfileName -ConfigPath $explicitCfg)
     }
     'shell' {
+        if (-not (Test-WslDistroExists -DistroName $cfg.distroName)) {
+            $profileHint = if ($ProfileName) { " -Profile $ProfileName" } else { '' }
+            throw "Distro '$($cfg.distroName)' does not exist. Run '.\box.ps1 init$profileHint' (or '.\box.ps1 up$profileHint') first."
+        }
         if ($cfg.docker.enabled) {
             [void](Sync-DockerDesktopSocketBridge)
+        }
+        if (-not (Wait-WslSystemdReady -DistroName $cfg.distroName -TimeoutSeconds 45)) {
+            throw "Distro '$($cfg.distroName)' failed to start systemd hardening."
         }
         Sync-HostIpsIfChanged -Config $cfg
         & wsl.exe -d $cfg.distroName -u $cfg.agentUser.name --cd ~
