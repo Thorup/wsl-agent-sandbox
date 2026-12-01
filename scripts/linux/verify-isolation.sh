@@ -283,10 +283,17 @@ if [[ "${EGRESS_MODE}" == "allowlist" ]]; then
   fi
 
   if [[ "${ALLOWED_DOMAIN_COUNT}" -gt 0 ]] && [[ -n "${ALLOWLIST_PROBE_URL}" ]]; then
-    if curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -fsSI --max-time 8 "${ALLOWLIST_PROBE_URL}" >/dev/null 2>&1 || curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -sS -o /dev/null -w '%{http_code}' --max-time 8 "${ALLOWLIST_PROBE_URL}" | grep -qE '^[234][0-9]{2}$'; then
+    if curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -fsSI --max-time 8 "${ALLOWLIST_PROBE_URL}" >/dev/null 2>&1; then
       pass "Allowlisted egress works via proxy (${ALLOWLIST_PROBE_URL})"
     else
-      fail "Allowlisted egress failed via proxy (${ALLOWLIST_PROBE_URL})"
+      PROBE_CODE="$(curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -sS -o /dev/null -w '%{http_code}' --max-time 8 "${ALLOWLIST_PROBE_URL}" 2>/dev/null)" || PROBE_CODE="${PROBE_CODE:-000}"
+      if [[ "${ALLOWLIST_PROBE_URL}" == http://* ]] && [[ "${PROBE_CODE}" =~ ^[23][0-9]{2}$ ]]; then
+        pass "Allowlisted egress works via proxy (${ALLOWLIST_PROBE_URL})"
+      elif [[ "${ALLOWLIST_PROBE_URL}" == https://* ]] && [[ "${PROBE_CODE}" =~ ^(2[0-9]{2}|3[0-9]{2}|401|404|405)$ ]]; then
+        pass "Allowlisted egress works via proxy (${ALLOWLIST_PROBE_URL})"
+      else
+        fail "Allowlisted egress failed via proxy (${ALLOWLIST_PROBE_URL}) (HTTP ${PROBE_CODE})"
+      fi
     fi
   elif [[ "${ALLOWED_DOMAIN_COUNT}" -gt 0 ]]; then
     pass "Strict allowlist active (${ALLOWED_DOMAIN_COUNT} wildcard pattern(s) configured)"
