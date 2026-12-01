@@ -148,10 +148,28 @@ function Get-ResolvedProfileUidMap {
     }
 
     foreach ($p in ($allProfiles | Sort-Object)) {
-        $pPath = Get-ProfileOverridePath -RepoRoot $RepoRoot -Profile $p
+        $pPath = Get-ProfileOverridePath -RepoRoot $RepoRoot -ProfileName $p
         $hasExplicitUid = $false
+        $profileInvalidReason = $null
+        $pObj = $null
         if ($pPath) {
-            $pObj = (Get-Content -LiteralPath $pPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            try {
+                $pObj = (Get-Content -LiteralPath $pPath -Raw -Encoding UTF8) | ConvertFrom-Json
+                if (-not (Test-IsBoxJsonObject $pObj)) {
+                    $profileInvalidReason = 'expected a JSON object'
+                }
+            } catch {
+                $profileInvalidReason = $_.Exception.Message
+            }
+
+            if ($null -ne $profileInvalidReason) {
+                if ($p -eq $IncludeProfile) {
+                    throw "Invalid profile '$p' ($pPath): $profileInvalidReason"
+                }
+                Write-Warning "Skipping invalid profile '$p' ($pPath): $profileInvalidReason"
+                continue
+            }
+
             $pAgentUser = $null
             $pUid = $null
             if ((Read-BoxObjectProperty -Object $pObj -Name 'agentUser' -Value ([ref]$pAgentUser)) -and $null -ne $pAgentUser -and
@@ -209,7 +227,14 @@ function Resolve-BoxProfileConfig {
         $profilePath = Get-ProfileOverridePath -RepoRoot $RepoRoot -ProfileName $ProfileName
         $profObj = $null
         if ($profilePath) {
-            $profObj = (Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8) | ConvertFrom-Json
+            try {
+                $profObj = (Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8) | ConvertFrom-Json
+            } catch {
+                throw "Invalid profile '$ProfileName' ($profilePath): $($_.Exception.Message)"
+            }
+            if (-not (Test-IsBoxJsonObject $profObj)) {
+                throw "Invalid profile '$ProfileName' ($profilePath): expected a JSON object."
+            }
             $cfg = Merge-BoxConfigObject -Base $cfg -Override $profObj
         }
 

@@ -1104,6 +1104,62 @@ Assert-True "box.ps1 shell checks distro, bridges docker, waits 45s for systemd,
     ($shellCallOrder -join '|') -eq 'exists:test-shell-distro|docker-bridge|systemd:test-shell-distro:45|hostips:test-shell-distro|wsl:-d test-shell-distro -u agent --cd ~'
 )
 
+# Malformed profile isolation tests (Get-ResolvedProfileUidMap, Resolve-BoxProfileConfig, box.ps1 list)
+$tmpBadProfileRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-badprof-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+$tmpProfilesDir = Join-Path $tmpBadProfileRoot 'profiles'
+New-Item -ItemType Directory -Path $tmpProfilesDir -Force | Out-Null
+try {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'box.json') -Destination (Join-Path $tmpBadProfileRoot 'box.json') -Force
+    [System.IO.File]::WriteAllText((Join-Path $tmpProfilesDir 'good.json'), '{"network":{"egressMode":"open"}}', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $tmpProfilesDir 'broken.json'), '{ invalid json', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $tmpProfilesDir 'array.json'), '[1, 2, 3]', (New-Object System.Text.UTF8Encoding($false)))
+
+    $goodWarnings = New-Object System.Collections.Generic.List[string]
+    $goodResolved = $null
+    foreach ($item in (Resolve-BoxProfileConfig -RepoRoot $tmpBadProfileRoot -ProfileName 'good' 3>&1)) {
+        if ($item -is [System.Management.Automation.WarningRecord]) {
+            $goodWarnings.Add($item.Message)
+        } else {
+            $goodResolved = $item
+        }
+    }
+    Assert-True "Resolve-BoxProfileConfig -ProfileName 'good' succeeds despite malformed sibling profiles" ($null -ne $goodResolved -and $goodResolved.distroName -eq 'wsl-agent-sandbox-good')
+    Assert-True "Emits warnings for skipped broken/array sibling profiles" ($goodWarnings.Count -ge 2)
+
+    Assert-Throws "Resolve-BoxProfileConfig -ProfileName 'broken' fails with contextual path error" {
+        [void](Resolve-BoxProfileConfig -RepoRoot $tmpBadProfileRoot -ProfileName 'broken')
+    } 'broken\.json'
+
+    Assert-Throws "Resolve-BoxProfileConfig -ProfileName 'array' fails with contextual path error" {
+        [void](Resolve-BoxProfileConfig -RepoRoot $tmpBadProfileRoot -ProfileName 'array')
+    } 'array\.json'
+
+    $listIfAst = $boxAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -match "\`$Command\s*-eq\s*'list'"
+    }, $false)
+    Assert-True "Found 'list' command AST block in box.ps1" ($null -ne $listIfAst)
+    $listThenText = ($listIfAst.Clauses[0].Item2.Extent.Text -replace '\bexit\s+0\b', 'return')
+    $listLines = & ([scriptblock]::Create(@"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$StateRoot = '$($tmpBadProfileRoot -replace "'", "''")'
+`$ConfigPath = Join-Path `$StateRoot 'box.json'
+`$Command = 'list'
+function Get-WslDistroList { return @() }
+function Write-Host { param([Parameter(ValueFromRemainingArguments)]`$Rest) [string]`$Rest }
+& $listThenText 3>`$null
+"@))
+    $listJoined = ($listLines -join "`n")
+    Assert-True "box.ps1 list outputs default and good profiles even when broken profiles exist" ($listJoined -match 'default\s+distro=wsl-agent-sandbox' -and $listJoined -match 'good\s+distro=wsl-agent-sandbox-good')
+    Assert-True "box.ps1 list prints [ERROR] diagnostic row for broken profile" ($listJoined -match 'broken\s+\[ERROR\]')
+} finally {
+    if (Test-Path -LiteralPath $tmpBadProfileRoot) {
+        Remove-Item -LiteralPath $tmpBadProfileRoot -Recurse -Force
+    }
+}
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {

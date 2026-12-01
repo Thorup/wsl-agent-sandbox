@@ -1501,10 +1501,14 @@ if ($Command -eq 'list') {
     $listExplicitCfg = if ($ConfigPath -ne (Join-Path $StateRoot 'box.json')) { $ConfigPath } else { '' }
     Write-Host "=== Managed Sandbox Profiles ==="
     foreach ($pName in $profileNames) {
-        $c = Resolve-BoxProfileConfig -RepoRoot $StateRoot -ProfileName $pName -ExplicitConfigPath $listExplicitCfg -LocalOverrideSearchDir $StateRoot
-        $state = if ($registered -contains $c.distroName) { 'Installed' } else { 'Not Installed' }
         $label = if ($pName) { $pName } else { 'default' }
-        Write-Host ("  - {0,-15} distro={1,-28} uid={2} state={3}" -f $label, $c.distroName, $c.agentUser.uid, $state)
+        try {
+            $c = Resolve-BoxProfileConfig -RepoRoot $StateRoot -ProfileName $pName -ExplicitConfigPath $listExplicitCfg -LocalOverrideSearchDir $StateRoot
+            $state = if ($registered -contains $c.distroName) { 'Installed' } else { 'Not Installed' }
+            Write-Host ("  - {0,-15} distro={1,-28} uid={2} state={3}" -f $label, $c.distroName, $c.agentUser.uid, $state)
+        } catch {
+            Write-Host ("  - {0,-15} [ERROR] {1}" -f $label, $_.Exception.Message)
+        }
     }
     exit 0
 }
