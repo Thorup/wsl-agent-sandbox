@@ -131,11 +131,44 @@ EOF
   apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin docker-buildx-plugin
 fi
 
-# 2. uv
+# 2. uv (GitHub release tarball + SHA256 verification)
+install_uv() {
+  local bin_dir="${1:-/usr/local/bin}"
+  local arch="${2:-${ARCH:-$(dpkg --print-architecture)}}"
+  local uv_target="x86_64-unknown-linux-gnu"
+  if [[ "${arch}" == "arm64" ]]; then
+    uv_target="aarch64-unknown-linux-gnu"
+  fi
+  local archive_name="uv-${uv_target}.tar.gz"
+  local checksum_name="${archive_name}.sha256"
+  log "Installing uv (${uv_target}) into ${bin_dir} with SHA256 verification..."
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    local release_json asset_url checksum_url uv_bin uvx_bin
+    release_json="$(fetch_github_latest_json "astral-sh/uv")"
+    asset_url="$(printf '%s' "${release_json}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'] == sys.argv[1]))" "${archive_name}")"
+    checksum_url="$(printf '%s' "${release_json}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'] == sys.argv[1]))" "${checksum_name}")"
+    curl -fsSL "${asset_url}" -o "${tmp_dir}/${archive_name}"
+    curl -fsSL "${checksum_url}" -o "${tmp_dir}/${checksum_name}"
+    (cd "${tmp_dir}" && sha256sum --check "${checksum_name}")
+    tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"
+    uv_bin="$(find "${tmp_dir}" -maxdepth 2 -type f -name uv | head -n 1)"
+    uvx_bin="$(find "${tmp_dir}" -maxdepth 2 -type f -name uvx | head -n 1)"
+    if [[ -z "${uv_bin}" ]]; then
+      log "ERROR: uv binary missing from verified archive ${archive_name}" >&2
+      exit 1
+    fi
+    install -d -m 0755 "${bin_dir}"
+    install -o root -g root -m 0755 "${uv_bin}" "${bin_dir}/uv"
+    if [[ -n "${uvx_bin}" ]]; then
+      install -o root -g root -m 0755 "${uvx_bin}" "${bin_dir}/uvx"
+    fi
+  )
+}
+
 if [[ "${INSTALL_UV}" == "1" ]] && ! command -v uv >/dev/null 2>&1; then
-  log "Installing uv into /usr/local/bin..."
-  UV_INSTALL_DIR="/usr/local/bin" curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh
-  chmod 0755 /usr/local/bin/uv /usr/local/bin/uvx 2>/dev/null || true
+  install_uv "/usr/local/bin" "${ARCH}"
 fi
 
 # 3. Node.js LTS (22.x) + pnpm + Gemini CLI + optional Claude Code
@@ -153,8 +186,14 @@ if [[ "${INSTALL_NODE}" == "1" ]]; then
     done
   fi
   if ! command -v node >/dev/null 2>&1; then
-    log "Installing Node.js LTS..."
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    log "Installing Node.js LTS via NodeSource signed APT repository..."
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+    chmod a+r /etc/apt/keyrings/nodesource.gpg
+    cat >/etc/apt/sources.list.d/nodesource.list <<EOF
+deb [arch=${ARCH} signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main
+EOF
+    apt-get update -y
     apt-get install -y --no-install-recommends nodejs
   fi
   if [[ "${INSTALL_PNPM}" == "1" ]] && ! command -v pnpm >/dev/null 2>&1; then
@@ -186,20 +225,81 @@ if [[ "${INSTALL_KUBECTL}" == "1" ]] && ! command -v kubectl >/dev/null 2>&1; th
   log "Installed kubectl ${K8S_VER}."
 fi
 
-# 5. AWS CLI v2 (aws)
-if [[ "${INSTALL_AWS}" == "1" ]] && ! command -v aws >/dev/null 2>&1; then
-  AWS_ARCH="x86_64"
-  if [[ "${ARCH}" == "arm64" ]]; then
-    AWS_ARCH="aarch64"
+# 5. AWS CLI v2 (aws) with official PGP signature verification
+verify_aws_cli_zip_sig() {
+  local zip_path="$1"
+  local sig_path="$2"
+  local tmp_dir="$3"
+  local gnupg_home="${tmp_dir}/gnupg"
+  local key_file="${tmp_dir}/aws-cli.asc"
+  local expected_fpr="FB5DB77FD5C118B80511ADA8A6310ACC4672475C"
+  mkdir -p "${gnupg_home}"
+  chmod 0700 "${gnupg_home}"
+  # Official AWS CLI Team public key (A6310ACC4672475C, expires 2027-07-01) from AWS CLI docs
+  cat > "${key_file}" <<'EOF'
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBF2Cr7UBEADJZHcgusOJl7ENSyumXh85z0TRV0xJorM2B/JL0kHOyigQluUG
+ZMLhENaG0bYatdrKP+3H91lvK050pXwnO/R7fB/FSTouki4ciIx5OuLlnJZIxSzx
+PqGl0mkxImLNbGWoi6Lto0LYxqHN2iQtzlwTVmq9733zd3XfcXrZ3+LblHAgEt5G
+TfNxEKJ8soPLyWmwDH6HWCnjZ/aIQRBTIQ05uVeEoYxSh6wOai7ss/KveoSNBbYz
+gbdzoqI2Y8cgH2nbfgp3DSasaLZEdCSsIsK1u05CinE7k2qZ7KgKAUIcT/cR/grk
+C6VwsnDU0OUCideXcQ8WeHutqvgZH1JgKDbznoIzeQHJD238GEu+eKhRHcz8/jeG
+94zkcgJOz3KbZGYMiTh277Fvj9zzvZsbMBCedV1BTg3TqgvdX4bdkhf5cH+7NtWO
+lrFj6UwAsGukBTAOxC0l/dnSmZhJ7Z1KmEWilro/gOrjtOxqRQutlIqG22TaqoPG
+fYVN+en3Zwbt97kcgZDwqbuykNt64oZWc4XKCa3mprEGC3IbJTBFqglXmZ7l9ywG
+EEUJYOlb2XrSuPWml39beWdKM8kzr1OjnlOm6+lpTRCBfo0wa9F8YZRhHPAkwKkX
+XDeOGpWRj4ohOx0d2GWkyV5xyN14p2tQOCdOODmz80yUTgRpPVQUtOEhXQARAQAB
+tCFBV1MgQ0xJIFRlYW0gPGF3cy1jbGlAYW1hem9uLmNvbT6JAlQEEwEIAD4CGwMF
+CwkIBwIGFQoJCAsCBBYCAwECHgECF4AWIQT7Xbd/1cEYuAURraimMQrMRnJHXAUC
+akV0ygUJDqP4lQAKCRCmMQrMRnJHXFHjD/9eyZLYcKuQOlLvtqSDtUBiEZf6ZZjM
+i3ygYH8rJNtuToUH+HvSpe819urJCquXhDrlK6N+aqW0hCLtNABJG/vsafIgvIYJ
+hSGgpgtNnQyMV1jViRWqPjbouw8OkYKBThUfT1i2Y+wn58ifs6ODBCmTexWtXspA
+Si+Gt49xDOW0APmbOPnI+a4HJW6tVEo6MWS0WjzpiBayR3d1A4pt4YrPfSdDgpLo
+h2SLQqlRqvvVZJaWBjhkErNFpfsBA06sDcPEOb0G8LBUbR4WOcdvhe5LubJbZuxC
+AG9kNPCVeQP1ixwjgjXKysaxeQ6rv0VzIQgRp6tLVLWhy6AKDNvLjFSsmXZ1Wl08
+Y/RlOHXlzLuQMRE6sR1wOdRxc9TsrNWTGiBK65cvSWOy03JeBkQQ8pesqltiyxI9
+U21kkgiXtTSKNGfKK8pO27D81YANhRqPK7iTp6kuFiY2WtOg90KTMNlIT+Ff85Y2
+b1rHj6Z0SrCkJujhWk3IBPic/wJgz01LEc/OAdUPlby90RJZcIBhSlWhT7mXnXIO
+c0HWlNQrns2s3CTyYwZSiSlYe9ApeLwhjDo8NhbFuCAy61l6O5UsR4AfZxx/rGKv
+2wFb1/RN/P4gNe6vmxZAPjR0AQcwD3tc2McimOLr/22kmPz8IH3I0X7WoSFr0Biz
+E91G7bb0hOb/cA==
+=knv7
+-----END PGP PUBLIC KEY BLOCK-----
+EOF
+  GNUPGHOME="${gnupg_home}" gpg --batch --import "${key_file}"
+  local imported_fpr=""
+  imported_fpr="$(GNUPGHOME="${gnupg_home}" gpg --batch --list-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+  if [[ "${imported_fpr}" != "${expected_fpr}" ]]; then
+    log "ERROR: imported AWS CLI PGP key fingerprint mismatch: '${imported_fpr}'" >&2
+    return 1
   fi
-  log "Installing AWS CLI v2 (${AWS_ARCH})..."
+  GNUPGHOME="${gnupg_home}" gpg --batch --verify "${sig_path}" "${zip_path}"
+}
+
+install_aws_cli() {
+  local install_dir="${1:-/usr/local/aws-cli}"
+  local bin_dir="${2:-/usr/local/bin}"
+  local arch="${3:-${ARCH:-$(dpkg --print-architecture)}}"
+  local aws_arch="x86_64"
+  if [[ "${arch}" == "arm64" ]]; then
+    aws_arch="aarch64"
+  fi
+  log "Installing AWS CLI v2 (${aws_arch}) with PGP verification..."
   (
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "${tmp_dir}"' EXIT
-    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o "${tmp_dir}/awscliv2.zip"
+    local base_url="https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}.zip"
+    curl -fsSL "${base_url}" -o "${tmp_dir}/awscliv2.zip"
+    curl -fsSL "${base_url}.sig" -o "${tmp_dir}/awscliv2.zip.sig"
+    verify_aws_cli_zip_sig "${tmp_dir}/awscliv2.zip" "${tmp_dir}/awscliv2.zip.sig" "${tmp_dir}"
     unzip -q "${tmp_dir}/awscliv2.zip" -d "${tmp_dir}"
-    "${tmp_dir}/aws/install" --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update
+    "${tmp_dir}/aws/install" --bin-dir "${bin_dir}" --install-dir "${install_dir}" --update
   )
+}
+
+if [[ "${INSTALL_AWS}" == "1" ]] && ! command -v aws >/dev/null 2>&1; then
+  install_aws_cli "/usr/local/aws-cli" "/usr/local/bin" "${ARCH}"
   log "Installed $(aws --version 2>&1)."
 fi
 
@@ -233,6 +333,8 @@ install_dotnet_toolchains() {
       log "Installing .NET SDK (LTS) to ${install_dir}..."
       tmp_dir="$(mktemp -d)"
       installer_bin="${tmp_dir}/dotnet-install.sh"
+      # NOTE: dot.net/v1/dotnet-install.sh publishes no companion .sha256/.sig;
+      # relies on HTTPS/TLS inside an isolated subshell temp directory.
       curl -fsSL "${installer_url}" -o "${installer_bin}"
       chmod +x "${installer_bin}"
       mkdir -p "${install_dir}"
@@ -295,9 +397,36 @@ if [[ "${INSTALL_DOTNET}" == "1" ]]; then
 fi
 
 # 8. Rust toolchain (rustup, rustc, cargo, clippy, rustfmt) owned by agent user in $HOME
+install_rust_toolchain() {
+  local arch="${1:-${ARCH:-$(dpkg --print-architecture)}}"
+  local agent_name="${2:-${AGENT_NAME}}"
+  local dist_base_url="${3:-https://static.rust-lang.org/rustup/dist}"
+  local rust_target="x86_64-unknown-linux-gnu"
+  if [[ "${arch}" == "arm64" ]]; then
+    rust_target="aarch64-unknown-linux-gnu"
+  fi
+  log "Installing Rust (${rust_target}, SHA256-verified rustup-init + stable + clippy + rustfmt) for user '${agent_name}'..."
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    local init_url="${dist_base_url}/${rust_target}/rustup-init"
+    local init_bin="${tmp_dir}/rustup-init"
+    curl -fsSL "${init_url}" -o "${init_bin}"
+    curl -fsSL "${init_url}.sha256" -o "${init_bin}.sha256"
+    local expected_sha=""
+    expected_sha="$(awk '{print $1; exit}' "${init_bin}.sha256")"
+    if [[ ! "${expected_sha}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      log "ERROR: invalid rustup-init checksum from ${init_url}.sha256" >&2
+      exit 1
+    fi
+    printf '%s  rustup-init\n' "${expected_sha}" | (cd "${tmp_dir}" && sha256sum --check -)
+    chmod 0755 "${tmp_dir}" "${init_bin}"
+    AGENT_NAME="${agent_name}" run_as_agent_no_proxy "\"${init_bin}\" -y --no-modify-path --profile default -c clippy -c rustfmt"
+  )
+}
+
 if [[ "${INSTALL_RUST}" == "1" ]] && [[ ! -x "/home/${AGENT_NAME}/.cargo/bin/rustc" ]]; then
-  log "Installing Rust (rustup + stable + clippy + rustfmt) for user '${AGENT_NAME}'..."
-  run_as_agent_no_proxy 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile default -c clippy -c rustfmt'
+  install_rust_toolchain "${ARCH}" "${AGENT_NAME}"
   # shellcheck disable=SC2016 # $HOME expands inside the target user's shell
   log "Installed $(su -s /bin/bash - "${AGENT_NAME}" -c '"$HOME/.cargo/bin/rustc" --version && "$HOME/.cargo/bin/cargo" --version' | tr '\n' ' ')."
 fi
