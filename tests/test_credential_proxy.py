@@ -413,6 +413,36 @@ class CredentialProxyTests(unittest.TestCase):
             os.unlink(cfg_path)
             os.unlink(tcp_path)
 
+    def test_verify_caller_uid_supports_distinct_loopback_ip_and_half_closed_states(self):
+        proc_tcp_content = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0200007F:B001 0100007F:332D 01 00000000:00000000 00:00000000 00000000 26150        0 2001 1 00000000\n"
+            "   1: 0200007F:B002 0100007F:332D 01 00000000:00000000 00:00000000 00000000  1000        0 2002 1 00000000\n"
+            "   2: 0100007F:B003 0100007F:332D 04 00000000:00000000 00:00000000 00000000 26150        0 2003 1 00000000\n"
+            "   3: 0100007F:B004 0100007F:332D 05 00000000:00000000 00:00000000 00000000 26150        0 2004 1 00000000\n"
+            "   4: 0100007F:B005 0100007F:332D 04 00000000:00000000 00:00000000 00000000  1000        0 2005 1 00000000\n"
+            "   5: 0100007F:B006 0100007F:332D 05 00000000:00000000 00:00000000 00000000  1000        0 2006 1 00000000\n"
+            "   6: 0100007F:B007 0100007F:332D 06 00000000:00000000 00:00000000 00000000 26150        0 2007 1 00000000\n"
+            "   7: 0100007F:B008 0100007F:332D 0A 00000000:00000000 00:00000000 00000000 26150        0 2008 1 00000000\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".tcp", delete=False, encoding="utf-8") as tf:
+            tf.write(proc_tcp_content)
+            tcp_path = tf.name
+        try:
+            # 127.0.0.2 client connecting to 127.0.0.1 server
+            self.assertTrue(credential_proxy.verify_caller_uid(("127.0.0.2", 0xB001), 0x332D, 26150, (tcp_path,), server_ip="127.0.0.1"))
+            self.assertFalse(credential_proxy.verify_caller_uid(("127.0.0.2", 0xB002), 0x332D, 26150, (tcp_path,), server_ip="127.0.0.1"))
+            # Half-closed FIN_WAIT1 (04) and FIN_WAIT2 (05)
+            self.assertTrue(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB003), 0x332D, 26150, (tcp_path,)))
+            self.assertTrue(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB004), 0x332D, 26150, (tcp_path,)))
+            self.assertFalse(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB005), 0x332D, 26150, (tcp_path,)))
+            self.assertFalse(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB006), 0x332D, 26150, (tcp_path,)))
+            # TIME_WAIT (06) and LISTEN (0A) remain rejected
+            self.assertFalse(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB007), 0x332D, 26150, (tcp_path,)))
+            self.assertFalse(credential_proxy.verify_caller_uid(("127.0.0.1", 0xB008), 0x332D, 26150, (tcp_path,)))
+        finally:
+            os.unlink(tcp_path)
+
     def test_live_handler_rejects_mismatched_caller_uid_with_403(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
             json.dump(

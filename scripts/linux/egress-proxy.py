@@ -181,18 +181,30 @@ def _format_proc_net_addr(ip_obj, port):
     return [(f"{ip6_hex}:{port_hex}",)]
 
 
-def verify_caller_uid(client_address, server_port, allowed_uid, proc_net_paths=("/proc/net/tcp", "/proc/net/tcp6")):
+def _parse_unmapped_ip(raw_ip):
+    """Parse an IP string (stripping any zone ID) and unwrap IPv4-mapped IPv6 addresses."""
+    ip_obj = ipaddress.ip_address(str(raw_ip).split("%")[0].strip())
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def verify_caller_uid(
+    client_address,
+    server_port,
+    allowed_uid,
+    proc_net_paths=("/proc/net/tcp", "/proc/net/tcp6"),
+    server_ip="127.0.0.1",
+):
     """Verify via /proc/net/tcp{,6} that the connecting loopback socket belongs to root (0) or allowed_uid."""
     if allowed_uid is None:
         return True
     try:
         allowed_uid_int = int(allowed_uid)
-        client_ip_raw = str(client_address[0]).split("%")[0].strip()
         client_port = int(client_address[1])
         srv_port = int(server_port)
-        client_ip = ipaddress.ip_address(client_ip_raw)
-        if isinstance(client_ip, ipaddress.IPv6Address) and client_ip.ipv4_mapped is not None:
-            client_ip = client_ip.ipv4_mapped
+        client_ip = _parse_unmapped_ip(client_address[0])
+        srv_ip = _parse_unmapped_ip(server_ip)
     except (IndexError, TypeError, ValueError):
         return False
 
@@ -200,7 +212,7 @@ def verify_caller_uid(client_address, server_port, allowed_uid, proc_net_paths=(
     rem_candidates = set()
     for tup in _format_proc_net_addr(client_ip, client_port):
         local_candidates.update(tup)
-    for tup in _format_proc_net_addr(client_ip, srv_port):
+    for tup in _format_proc_net_addr(srv_ip, srv_port):
         rem_candidates.update(tup)
 
     for path in proc_net_paths:
@@ -216,7 +228,8 @@ def verify_caller_uid(client_address, server_port, allowed_uid, proc_net_paths=(
             local_col = parts[1].upper()
             rem_col = parts[2].upper()
             state_col = parts[3].upper()
-            if state_col != "01":
+            # Accept ESTABLISHED (01) and half-closed FIN_WAIT1 (04) / FIN_WAIT2 (05) client sockets.
+            if state_col not in ("01", "04", "05"):
                 continue
             if local_col in local_candidates and rem_col in rem_candidates:
                 try:
@@ -359,8 +372,8 @@ class EgressProxyHandler(http.server.BaseHTTPRequestHandler):
         allowed_uid = cfg.get("allowedCallerUid")
         if allowed_uid is None:
             return True
-        server_port = self.server.server_address[1]
-        if verify_caller_uid(self.client_address, server_port, allowed_uid):
+        server_ip, server_port = self.server.server_address[:2]
+        if verify_caller_uid(self.client_address, server_port, allowed_uid, server_ip=server_ip):
             return True
         self.log_message("DENY CALLER_UID client=%s allowed_uid=%s", self.client_address, allowed_uid)
         self.send_error(403, "egress-proxy: caller UID forbidden")
