@@ -463,8 +463,7 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             "egressProxyPort": 3128,
             "expectedTools": ["python3"],
         }
-        # Note: upstream HTTP 403 rejection in positive probe is tracked separately in #188;
-        # verify positive probe failure (502/22) and blocked-domain non-403 failure (200) both fail the script.
+        # Verify positive probe failures (502/22, 403, 407) and blocked-domain non-403 failure (200) fail the script.
         nc_script = "exit 1\n"
         dig_script = "exit 1\n"
         curl_fail_positive = (
@@ -479,7 +478,54 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         )
         proc, _, _, _ = self._run_verify_script(policy, nc_script, dig_script, curl_fail_positive)
         self.assertEqual(proc.returncode, 1, proc.stdout)
-        self.assertIn("[FAIL] Allowlisted egress failed via proxy (https://github.com)", proc.stdout)
+        self.assertIn("[FAIL] Allowlisted egress failed via proxy (https://github.com) (HTTP 502)", proc.stdout)
+
+        for deny_code in ("403", "407"):
+            curl_deny = (
+                'url="${*: -1}"\n'
+                'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
+                'if [[ "${url}" == *"blocked-verify.example.invalid"* ]]; then printf "403"; exit 0; fi\n'
+                'if [[ "${url}" == "https://github.com" ]]; then\n'
+                '  if [[ "$*" == *"-fsSI"* ]]; then exit 22; fi\n'
+                f'  printf "{deny_code}"; exit 0\n'
+                "fi\n"
+                "exit 22\n"
+            )
+            proc_deny, _, _, _ = self._run_verify_script(policy, nc_script, dig_script, curl_deny)
+            self.assertEqual(proc_deny.returncode, 1, proc_deny.stdout)
+            self.assertIn(f"[FAIL] Allowlisted egress failed via proxy (https://github.com) (HTTP {deny_code})", proc_deny.stdout)
+
+        # https:// endpoint returning 401 when HEAD fails passes (upstream reachable)
+        curl_https_401 = (
+            'url="${*: -1}"\n'
+            'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
+            'if [[ "${url}" == *"blocked-verify.example.invalid"* ]]; then printf "403"; exit 0; fi\n'
+            'if [[ "${url}" == "https://github.com" ]]; then\n'
+            '  if [[ "$*" == *"-fsSI"* ]]; then exit 22; fi\n'
+            '  printf "401"; exit 0\n'
+            "fi\n"
+            "exit 22\n"
+        )
+        proc_401, _, _, _ = self._run_verify_script(policy, nc_script, dig_script, curl_https_401)
+        self.assertEqual(proc_401.returncode, 0, proc_401.stdout)
+        self.assertIn("[PASS] Allowlisted egress works via proxy (https://github.com)", proc_401.stdout)
+
+        # http:// apt preset returning 403 must fail (plain HTTP requires 2xx/3xx)
+        apt_policy = dict(policy, allowedDomains=["apt"])
+        curl_http_403 = (
+            'url="${*: -1}"\n'
+            'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
+            'if [[ "${url}" == *"blocked-verify.example.invalid"* ]]; then printf "403"; exit 0; fi\n'
+            'if [[ "${url}" == "http://archive.ubuntu.com/ubuntu/dists/"*"/Release" ]]; then\n'
+            '  if [[ "$*" == *"-fsSI"* ]]; then exit 22; fi\n'
+            '  printf "403"; exit 0\n'
+            "fi\n"
+            "exit 22\n"
+        )
+        proc_http_403, _, _, _ = self._run_verify_script(apt_policy, nc_script, dig_script, curl_http_403)
+        self.assertEqual(proc_http_403.returncode, 1, proc_http_403.stdout)
+        self.assertIn("[FAIL] Allowlisted egress failed via proxy (http://archive.ubuntu.com/ubuntu/dists/", proc_http_403.stdout)
+        self.assertIn("(HTTP 403)", proc_http_403.stdout)
 
         curl_fail_blocked = (
             'url="${*: -1}"\n'
