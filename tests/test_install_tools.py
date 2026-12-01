@@ -318,6 +318,7 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
         self.assertIn("upgrade_aws_cli", toolchains_block.group(1))
         self.assertIn("upgrade_dotnet_toolchains", toolchains_block.group(1))
 
+        fn_verify_aws = _extract_bash_function(self.upgrade_text, "verify_aws_cli_zip_sig")
         fn_aws = _extract_bash_function(self.upgrade_text, "upgrade_aws_cli")
         fn_dotnet = _extract_bash_function(self.upgrade_text, "upgrade_dotnet_toolchains")
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -338,6 +339,15 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             with open(os.path.join(mock_bin, "aws"), "w", encoding="utf-8") as f:
                 f.write("#!/usr/bin/env bash\necho 'aws-cli/2.15.0 Python/3.11'\n")
             os.chmod(os.path.join(mock_bin, "aws"), 0o755)
+
+            # Mock gpg binary
+            with open(os.path.join(mock_bin, "gpg"), "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "$*" == *"--list-keys"* ]]; then echo "fpr:::::::::FB5DB77FD5C118B80511ADA8A6310ACC4672475C:"; exit 0; fi\n'
+                    "exit 0\n"
+                )
+            os.chmod(os.path.join(mock_bin, "gpg"), 0o755)
 
             # Mock dotnet binary
             with open(os.path.join(dotnet_dir, "dotnet"), "w", encoding="utf-8") as f:
@@ -384,6 +394,7 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                 "declare -A AFTER_VERSIONS=()",
                 'log() { echo "[upgrade] $*"; }',
                 'record_ver() { local n="$1" c="$2" p="$3"; local v; v="$(bash -c "${c}" 2>/dev/null | head -n 1 || true)"; if [[ "${p}" == "before" ]]; then BEFORE_VERSIONS["${n}"]="${v}"; else AFTER_VERSIONS["${n}"]="${v}"; fi; }',
+                fn_verify_aws,
                 fn_aws,
                 fn_dotnet,
                 'p_policy="$1"; p_aws="$2"; p_dotnet="$3"; p_mock="$4"',
@@ -461,9 +472,9 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
     def _symlink_sys_bin(self, sys_bin: str):
         for util in (
             "awk", "bash", "cat", "chmod", "chown", "cp", "dirname", "echo", "env",
-            "find", "grep", "head", "ln", "mkdir", "mktemp", "mv",
+            "find", "grep", "gzip", "head", "ln", "mkdir", "mktemp", "mv",
             "printf", "python3", "readlink", "rm", "sed", "sh", "sha256sum", "tail",
-            "tar", "tr", "uname", "wc",
+            "tar", "touch", "tr", "uname", "wc",
         ):
             resolved = shutil.which(util)
             if resolved:
@@ -630,6 +641,53 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
         for rec in self._last_env_records:
             self.assertEqual(rec, "curl|||||")
 
+    def _write_exec(self, path: str, content: str):
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.chmod(path, 0o755)
+
+    def _write_mock_install(self, mock_bin: str):
+        self._write_exec(
+            os.path.join(mock_bin, "install"),
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [[ "${1:-}" == "-d" || "${2:-}" == "-d" || "${1:-}" == "-m" && " $* " == *" -d "* ]]; then\n'
+            '  mkdir -p "${*: -1}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'src="${*: -2:1}"\n'
+            'dst="${*: -1}"\n'
+            'mkdir -p "$(dirname "${dst}")"\n'
+            'cp "${src}" "${dst}"\n'
+            'chmod 0755 "${dst}"\n',
+        )
+
+    @staticmethod
+    def _build_uv_release_artifacts(tmpdir: str, bin_script: str, tamper_sha: bool = False):
+        import hashlib
+        import io
+        import tarfile
+
+        archive_name = "uv-x86_64-unknown-linux-gnu.tar.gz"
+        archive_path = os.path.join(tmpdir, archive_name)
+        sha_path = os.path.join(tmpdir, f"{archive_name}.sha256")
+
+        with tarfile.open(archive_path, "w:gz") as tf:
+            for name, payload in (("uv-x86_64-unknown-linux-gnu/uv", bin_script), ("uv-x86_64-unknown-linux-gnu/uvx", "#!/usr/bin/env bash\nexit 0\n")):
+                data = payload.encode("utf-8")
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(data)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(data))
+
+        with open(archive_path, "rb") as af:
+            digest = hashlib.sha256(af.read()).hexdigest()
+        if tamper_sha:
+            digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+        with open(sha_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"{digest}  {archive_name}\n")
+        return archive_path, sha_path
+
     def test_install_tools_end_to_end_clears_bash_env_and_proxy_in_children_and_su(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             posix_tmp = self._posix_expr(tmpdir)
@@ -646,6 +704,15 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             posix_profile = self._posix_expr(profile_script)
             posix_env_log = self._posix_expr(env_log)
             posix_usr_local_bin = self._posix_expr(usr_local_bin)
+
+            uv_stub = (
+                "#!/usr/bin/env bash\n"
+                f'echo "uv_cli|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
+                "bash -c 'echo \"uv_nested_bash|${BASH_ENV:-}|${HTTP_PROXY:-}|${HTTPS_PROXY:-}|${http_proxy:-}|${https_proxy:-}\" >> \""
+                + posix_env_log
+                + "\"'\n"
+            )
+            archive_path, sha_path = self._build_uv_release_artifacts(tmpdir, uv_stub)
 
             with open(policy_path, "w", encoding="utf-8") as f:
                 json.dump(
@@ -665,35 +732,60 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
                 )
 
             self._symlink_sys_bin(sys_bin)
+            self._write_mock_install(mock_bin)
 
             for tool, body in (
                 ("id", 'if [[ "${1:-}" == "-u" && $# -eq 1 ]]; then echo 0; else exit 1; fi'),
-                ("dpkg", 'echo amd64'),
-                ("apt-get", 'exit 0'),
-                ("systemctl", 'exit 0'),
+                ("dpkg", "echo amd64"),
+                ("apt-get", "exit 0"),
+                ("systemctl", "exit 0"),
                 ("su", f'cmd="${{*: -1}}"\nsource "{posix_profile}"\nbash -c "${{cmd}}"'),
             ):
-                p = os.path.join(mock_bin, tool)
-                with open(p, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(f"#!/usr/bin/env bash\n{body}\n")
-                os.chmod(p, 0o755)
+                self._write_exec(os.path.join(mock_bin, tool), f"#!/usr/bin/env bash\n{body}\n")
 
-            mock_curl = os.path.join(mock_bin, "curl")
-            with open(mock_curl, "w", encoding="utf-8", newline="\n") as f:
-                f.write(
-                    "#!/usr/bin/env bash\n"
-                    f'echo "curl|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
-                    "cat <<'UVINST'\n"
-                    f'echo "uv_installer|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
-                    'cat > "${UV_INSTALL_DIR}/uv" <<\'UVBIN\'\n'
-                    "#!/usr/bin/env bash\n"
-                    f'echo "uv_cli|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
-                    "bash -c 'echo \"uv_nested_bash|${BASH_ENV:-}|${HTTP_PROXY:-}|${HTTPS_PROXY:-}|${http_proxy:-}|${https_proxy:-}\" >> \"" + posix_env_log + "\"'\n"
-                    "UVBIN\n"
-                    'chmod 0755 "${UV_INSTALL_DIR}/uv"\n'
-                    "UVINST\n"
-                )
-            os.chmod(mock_curl, 0o755)
+            release_json = json.dumps(
+                {
+                    "tag_name": "0.7.0",
+                    "assets": [
+                        {
+                            "name": "uv-x86_64-unknown-linux-gnu.tar.gz",
+                            "browser_download_url": "https://example.invalid/uv.tar.gz",
+                        },
+                        {
+                            "name": "uv-x86_64-unknown-linux-gnu.tar.gz.sha256",
+                            "browser_download_url": "https://example.invalid/uv.tar.gz.sha256",
+                        },
+                    ],
+                }
+            )
+            release_json_path = os.path.join(tmpdir, "uv-release.json")
+            with open(release_json_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(release_json)
+
+            self._write_exec(
+                os.path.join(mock_bin, "curl"),
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'echo "curl|${{BASH_ENV:-}}|${{HTTP_PROXY:-}}|${{HTTPS_PROXY:-}}|${{http_proxy:-}}|${{https_proxy:-}}" >> "{posix_env_log}"\n'
+                'url="${*: -1}"\n'
+                'out=""\n'
+                'while [[ $# -gt 0 ]]; do\n'
+                '  case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac\n'
+                "done\n"
+                'if [[ "${url}" == *"api.github.com"* ]]; then\n'
+                f'  cat "{self._posix_expr(release_json_path)}"\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "${url}" == *".sha256" ]]; then\n'
+                f'  cp "{self._posix_expr(sha_path)}" "${{out}}"\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [[ "${url}" == *".tar.gz" ]]; then\n'
+                f'  cp "{self._posix_expr(archive_path)}" "${{out}}"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 22\n",
+            )
 
             content = (
                 self.install_text
@@ -725,11 +817,221 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             stages = {r.split("|", 1)[0]: r for r in records}
             self.assertEqual(
                 set(stages.keys()),
-                {"curl", "uv_installer", "uv_cli", "uv_nested_bash"},
+                {"curl", "uv_cli", "uv_nested_bash"},
                 records,
             )
             for stage, rec in stages.items():
                 self.assertEqual(rec, f"{stage}|||||", f"Proxy/BASH_ENV leaked in {stage}: {rec}")
+
+    def test_no_unverified_curl_pipe_shell_and_signed_nodesource_apt(self):
+        for label, text in (("install-tools.sh", self.install_text), ("upgrade-tools.sh", self.upgrade_text)):
+            self.assertNotRegex(
+                text,
+                r"curl\b[^|\n]*\|\s*(?:env\s+[^|\n]*\s+)?(?:ba)?sh\b",
+                f"Unverified curl | shell pipe found in {label}",
+            )
+        self.assertIn("https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key", self.install_text)
+        self.assertIn("signed-by=/etc/apt/keyrings/nodesource.gpg", self.install_text)
+        self.assertNotIn("dotnet-install.sh.sha256", self.install_text)
+        self.assertNotIn("dotnet-install.sh.sha256", self.upgrade_text)
+        self.assertIn("no companion .sha256/.sig", self.install_text)
+        self.assertIn("no companion .sha256/.sig", self.upgrade_text)
+
+    def _run_aws_verify_case(self, script_text: str, fn_name: str, gpg_mode: str):
+        fn_verify = _extract_bash_function(script_text, "verify_aws_cli_zip_sig")
+        fn_target = _extract_bash_function(script_text, fn_name)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            aws_dir = os.path.join(tmpdir, "aws-cli")
+            sys_bin = os.path.join(tmpdir, "sys-bin")
+            unzip_log = os.path.join(tmpdir, "unzip.log")
+            aws_install_log = os.path.join(tmpdir, "aws-install.log")
+            gpg_log = os.path.join(tmpdir, "gpg.log")
+            for d in (mock_bin, aws_dir, sys_bin):
+                os.makedirs(d, exist_ok=True)
+            self._symlink_sys_bin(sys_bin)
+
+            self._write_exec(os.path.join(mock_bin, "aws"), "#!/usr/bin/env bash\necho 'aws-cli/2.15.0'\n")
+            if gpg_mode == "bad_fpr":
+                gpg_body = (
+                    'if [[ "$*" == *"--list-keys"* ]]; then echo "fpr:::::::::DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF:"; exit 0; fi\n'
+                    "exit 0\n"
+                )
+            elif gpg_mode == "bad_sig":
+                gpg_body = (
+                    'if [[ "$*" == *"--list-keys"* ]]; then echo "fpr:::::::::FB5DB77FD5C118B80511ADA8A6310ACC4672475C:"; exit 0; fi\n'
+                    'if [[ "$*" == *"--verify"* ]]; then exit 2; fi\n'
+                    "exit 0\n"
+                )
+            else:
+                gpg_body = (
+                    'if [[ "$*" == *"--list-keys"* ]]; then echo "fpr:::::::::FB5DB77FD5C118B80511ADA8A6310ACC4672475C:"; exit 0; fi\n'
+                    "exit 0\n"
+                )
+            self._write_exec(
+                os.path.join(mock_bin, "gpg"),
+                f'#!/usr/bin/env bash\necho "$*" >> "{self._posix_expr(gpg_log)}"\n{gpg_body}',
+            )
+            self._write_exec(
+                os.path.join(mock_bin, "unzip"),
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{self._posix_expr(unzip_log)}"\n'
+                'dest="${*: -1}"\nmkdir -p "${dest}/aws"\n'
+                f'printf "#!/usr/bin/env bash\necho \\$* >> \\"{self._posix_expr(aws_install_log)}\\"\n" > "${{dest}}/aws/install"\n'
+                'chmod +x "${dest}/aws/install"\n',
+            )
+            self._write_exec(
+                os.path.join(mock_bin, "curl"),
+                "#!/usr/bin/env bash\n"
+                'out=""\nwhile [[ $# -gt 0 ]]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\n'
+                'touch "${out}"\n',
+            )
+
+            bash_code = "\n".join([
+                "set -euo pipefail",
+                "declare -A BEFORE_VERSIONS=()",
+                "declare -A AFTER_VERSIONS=()",
+                'log() { echo "[aws-test] $*"; }',
+                'record_ver() { :; }',
+                fn_verify,
+                fn_target,
+                'export PATH="$1:$2"',
+                f'{fn_name} "$3" "$1" "amd64"',
+            ])
+            proc = subprocess.run(
+                ["bash", "-c", bash_code, "_", self._posix_expr(mock_bin), self._posix_expr(sys_bin), self._posix_expr(aws_dir)],
+                capture_output=True,
+                text=True,
+            )
+            unzipped = os.path.exists(unzip_log)
+            installed = os.path.exists(aws_install_log)
+            return proc, unzipped, installed
+
+    def test_aws_cli_pgp_verification_fails_closed_on_bad_sig_or_fingerprint(self):
+        for script_text, fn_name in ((self.install_text, "install_aws_cli"), (self.upgrade_text, "upgrade_aws_cli")):
+            proc, unzipped, installed = self._run_aws_verify_case(script_text, fn_name, "ok")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(unzipped and installed, f"{fn_name} should install when signature passes")
+
+            for bad_mode in ("bad_sig", "bad_fpr"):
+                proc_bad, unzipped_bad, installed_bad = self._run_aws_verify_case(script_text, fn_name, bad_mode)
+                self.assertNotEqual(proc_bad.returncode, 0, f"{fn_name} ({bad_mode}) must fail closed")
+                self.assertFalse(unzipped_bad, f"{fn_name} ({bad_mode}) must not unzip before verification")
+                self.assertFalse(installed_bad, f"{fn_name} ({bad_mode}) must not run aws/install")
+
+    def test_install_uv_verifies_sha256_and_aborts_on_mismatch(self):
+        fn_gh = _extract_bash_function(self.install_text, "fetch_github_latest_json")
+        fn_uv = _extract_bash_function(self.install_text, "install_uv")
+        for tamper in (False, True):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                mock_bin = os.path.join(tmpdir, "mock-bin")
+                sys_bin = os.path.join(tmpdir, "sys-bin")
+                dest_bin = os.path.join(tmpdir, "dest-bin")
+                for d in (mock_bin, sys_bin, dest_bin):
+                    os.makedirs(d, exist_ok=True)
+                self._symlink_sys_bin(sys_bin)
+                self._write_mock_install(mock_bin)
+                archive_path, sha_path = self._build_uv_release_artifacts(
+                    tmpdir, "#!/usr/bin/env bash\necho 'uv 0.7.0'\n", tamper_sha=tamper
+                )
+                release_json = json.dumps({
+                    "tag_name": "0.7.0",
+                    "assets": [
+                        {"name": "uv-x86_64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://example.invalid/uv.tar.gz"},
+                        {"name": "uv-x86_64-unknown-linux-gnu.tar.gz.sha256", "browser_download_url": "https://example.invalid/uv.tar.gz.sha256"},
+                    ],
+                })
+                rel_path = os.path.join(tmpdir, "rel.json")
+                with open(rel_path, "w", encoding="utf-8") as f:
+                    f.write(release_json)
+                self._write_exec(
+                    os.path.join(mock_bin, "curl"),
+                    "#!/usr/bin/env bash\nset -euo pipefail\n"
+                    'url="${*: -1}"\nout=""\nwhile [[ $# -gt 0 ]]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\n'
+                    f'if [[ "${{url}}" == *"api.github.com"* ]]; then cat "{self._posix_expr(rel_path)}"; exit 0; fi\n'
+                    f'if [[ "${{url}}" == *".sha256" ]]; then cp "{self._posix_expr(sha_path)}" "${{out}}"; exit 0; fi\n'
+                    f'cp "{self._posix_expr(archive_path)}" "${{out}}"\n',
+                )
+                bash_code = "\n".join([
+                    "set -euo pipefail",
+                    'log() { echo "[uv-test] $*"; }',
+                    fn_gh,
+                    fn_uv,
+                    'export PATH="$1:$2"',
+                    'install_uv "$3" "amd64"',
+                ])
+                proc = subprocess.run(
+                    ["bash", "-c", bash_code, "_", self._posix_expr(mock_bin), self._posix_expr(sys_bin), self._posix_expr(dest_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                if tamper:
+                    self.assertNotEqual(proc.returncode, 0, "Tampered uv checksum must fail")
+                    self.assertFalse(os.path.exists(os.path.join(dest_bin, "uv")))
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{proc.stderr}\n{proc.stdout}")
+                    self.assertTrue(os.path.exists(os.path.join(dest_bin, "uv")))
+                    self.assertTrue(os.path.exists(os.path.join(dest_bin, "uvx")))
+
+    def test_install_rust_verifies_sha256_and_aborts_on_mismatch(self):
+        import hashlib
+
+        fn_rust = _extract_bash_function(self.install_text, "install_rust_toolchain")
+        for mode in ("ok", "bad_sha", "invalid_sha_format"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                mock_bin = os.path.join(tmpdir, "mock-bin")
+                sys_bin = os.path.join(tmpdir, "sys-bin")
+                ran_log = os.path.join(tmpdir, "rustup-ran.log")
+                payload_path = os.path.join(tmpdir, "rustup-init.payload")
+                sha_path = os.path.join(tmpdir, "rustup-init.sha256")
+                for d in (mock_bin, sys_bin):
+                    os.makedirs(d, exist_ok=True)
+                self._symlink_sys_bin(sys_bin)
+                self._write_exec(
+                    payload_path,
+                    f'#!/usr/bin/env bash\necho "$*" >> "{self._posix_expr(ran_log)}"\n',
+                )
+                with open(payload_path, "rb") as pf:
+                    digest = hashlib.sha256(pf.read()).hexdigest()
+                if mode == "bad_sha":
+                    digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+                with open(sha_path, "w", encoding="utf-8", newline="\n") as f:
+                    if mode == "invalid_sha_format":
+                        f.write("<html>not a checksum</html>\n")
+                    else:
+                        f.write(f"{digest} *target/x86_64-unknown-linux-gnu/release/rustup-init\n")
+                self._write_exec(
+                    os.path.join(mock_bin, "su"),
+                    '#!/usr/bin/env bash\ncmd="${*: -1}"\nbash -c "${cmd}"\n',
+                )
+                self._write_exec(
+                    os.path.join(mock_bin, "curl"),
+                    "#!/usr/bin/env bash\nset -euo pipefail\n"
+                    'url="${*: -1}"\nout=""\nwhile [[ $# -gt 0 ]]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\n'
+                    f'if [[ "${{url}}" == *".sha256" ]]; then cp "{self._posix_expr(sha_path)}" "${{out}}"; exit 0; fi\n'
+                    f'cp "{self._posix_expr(payload_path)}" "${{out}}"\n',
+                )
+                bash_code = "\n".join([
+                    "set -euo pipefail",
+                    'log() { echo "[rust-test] $*"; }',
+                    'run_as_agent_no_proxy() { su -s /bin/bash - "${AGENT_NAME}" -c "$1"; }',
+                    fn_rust,
+                    'export PATH="$1:$2"',
+                    'install_rust_toolchain "amd64" "agent" "https://example.invalid/rustup/dist"',
+                ])
+                proc = subprocess.run(
+                    ["bash", "-c", bash_code, "_", self._posix_expr(mock_bin), self._posix_expr(sys_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                if mode == "ok":
+                    self.assertEqual(proc.returncode, 0, f"{proc.stderr}\n{proc.stdout}")
+                    with open(ran_log, encoding="utf-8") as f:
+                        ran_args = f.read()
+                    self.assertIn("-y --no-modify-path --profile default -c clippy -c rustfmt", ran_args)
+                else:
+                    self.assertNotEqual(proc.returncode, 0, f"Mode {mode} must fail closed")
+                    self.assertFalse(os.path.exists(ran_log), f"Mode {mode} must not execute rustup-init")
 
 
 if __name__ == "__main__":
