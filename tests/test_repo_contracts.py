@@ -239,17 +239,32 @@ class TestRepoContracts(unittest.TestCase):
         cp_match = re.search(r"cp -r\s+(.*?)\"dist/\$\{PKG_NAME\}/\"", release_yml, re.DOTALL)
         self.assertIsNotNone(cp_match, "Could not locate cp -r archive step in .github/workflows/release.yml")
         cp_items = set(re.findall(r"[A-Za-z0-9_.-]+", cp_match.group(1).replace("\\\n", " ")))
-        for required_dir in ("assets", "docs", "scripts", "systemd", "packaging"):
+        for required_entry in (
+            "box.json",
+            "box.example.json",
+            "box.schema.json",
+            "secrets.schema.json",
+            "assets",
+            "docs",
+            "scripts",
+            "systemd",
+            "packaging",
+        ):
             self.assertIn(
-                required_dir,
+                required_entry,
                 cp_items,
-                f"Expected '{required_dir}' in release.yml cp -r archive list",
+                f"Expected '{required_entry}' in release.yml cp -r archive list",
             )
         self.assertIn(
             "dist/wsl-agent-sandbox.json",
             release_yml,
             "Expected release.yml to render and upload dist/wsl-agent-sandbox.json",
         )
+
+        gitattributes_path = os.path.join(REPO_ROOT, ".gitattributes")
+        with open(gitattributes_path, encoding="utf-8") as f:
+            gitattributes = f.read()
+        self.assertIn("*.py text eol=lf", gitattributes, "Expected .gitattributes to enforce LF for *.py")
 
     def test_npm_and_pnpm_user_env_configured_for_non_root(self):
         with open(os.path.join(REPO_ROOT, "scripts/linux/apply-policy.sh"), encoding="utf-8") as f:
