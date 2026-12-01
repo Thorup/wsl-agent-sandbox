@@ -101,7 +101,7 @@ export BASH_ENV="/etc/profile.d/99-agent-box.sh"
 if [ -r "$HOME/.config/wsl-agent-sandbox/secrets.env" ]; then
   . "$HOME/.config/wsl-agent-sandbox/secrets.env"
 fi
-# Load active profile overrides (managed by use-gcloud / use-aws)
+# Load active profile overrides (managed by use-gcloud / use-aws / use-github)
 if [ -r "$HOME/.config/wsl-agent-sandbox/active-overrides.env" ]; then
   . "$HOME/.config/wsl-agent-sandbox/active-overrides.env"
 fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Synchronize dynamic agent instructions (.md), supplementary SKILL.md files,
-and multi-cloud profile switchers (use-gcloud, use-aws, box-context) inside
+and multi-cloud/GitHub profile switchers (use-gcloud, use-aws, use-github, box-context) inside
 wsl-agent-sandbox.
 
 Never writes secret values (tokens, private keys, passwords) into any
@@ -824,7 +824,7 @@ def render_skill_markdown(summary):
     body = render_context_markdown(summary)
     frontmatter = """---
 name: wsl-agent-sandbox
-description: Hardened WSL2 sandbox environment guide, active cloud profiles (gcloud multi-project, AWS multi-profile, Git/SSH, Kubernetes), profile switchers (use-gcloud, use-aws, box-context), shared mounts, network rules, and Docker policy proxy constraints. Activate whenever switching GCP projects, AWS profiles, debugging permission/network/Docker errors, or checking available credentials in this sandbox.
+description: Hardened WSL2 sandbox environment guide, active cloud/GitHub profiles (gcloud multi-project, AWS multi-profile, GitHub PAT profiles, Git/SSH, Kubernetes), profile switchers (use-gcloud, use-aws, use-github, box-context), shared mounts, network rules, and Docker policy proxy constraints. Activate whenever switching GCP projects, AWS profiles, GitHub profiles/accounts, debugging permission/network/Docker errors, or checking available credentials in this sandbox.
 ---
 
 """
