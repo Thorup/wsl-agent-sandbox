@@ -406,6 +406,176 @@ class TestInstallAndUpgradeHelpers(unittest.TestCase):
             self.assertIn("--channel 8.0 ", dotnet_calls[1])
             self.assertIn("WARN: skipping invalid packages.dotnetChannels entry 'bad'", proc.stdout)
 
+    def test_no_global_exit_trap_clobber_in_install_or_upgrade_scripts(self):
+        self.assertNotIn("trap - EXIT", self.install_text)
+        self.assertNotIn("trap - EXIT", self.upgrade_text)
+        self.assertIn("\ntrap restore_maintenance_egress EXIT\n", self.upgrade_text)
+
+        # Every trap ... EXIT in install-tools.sh must be indented inside a subshell, never top-level.
+        for line in self.install_text.splitlines():
+            if "trap " in line and "EXIT" in line:
+                self.assertTrue(
+                    line.startswith("    "),
+                    f"Expected subshell-indented EXIT trap in install-tools.sh, got: {line!r}",
+                )
+
+    def test_install_dotnet_toolchains_preserves_caller_exit_trap(self):
+        fn_install = _extract_bash_function(self.install_text, "install_dotnet_toolchains")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = os.path.join(tmpdir, "policy.json")
+            dotnet_dir = os.path.join(tmpdir, "dotnet")
+            os.makedirs(dotnet_dir, exist_ok=True)
+            with open(policy_path, "w", encoding="utf-8") as f:
+                json.dump({"packages": {"installDotnetSdk": True, "dotnetChannels": ["8.0"]}}, f)
+            with open(os.path.join(dotnet_dir, "dotnet"), "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env bash\necho '8.0.428 [/tmp/sdk]'\n")
+            os.chmod(os.path.join(dotnet_dir, "dotnet"), 0o755)
+
+            bash_code = "\n".join([
+                "set -euo pipefail",
+                'log() { echo "[install-tools] $*"; }',
+                "trap 'echo OUTER_EXIT_FIRED' EXIT",
+                fn_install,
+                'p_policy="$1"; p_dir="$2"; p_link="$3"',
+                'if command -v wslpath >/dev/null 2>&1; then',
+                '  for v in p_policy p_dir p_link; do',
+                '    if [[ "${!v}" == [A-Za-z]:* || "${!v}" == *\\\\* ]]; then printf -v "$v" "%s" "$(wslpath -u "${!v}")"; fi',
+                '  done',
+                'fi',
+                'install_dotnet_toolchains "${p_policy}" "${p_dir}" "${p_link}" "https://example.invalid/dotnet-install.sh"',
+            ])
+            proc = subprocess.run(
+                ["bash", "-c", bash_code, "_", policy_path, dotnet_dir, os.path.join(tmpdir, "bin-dotnet")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+            self.assertIn("OUTER_EXIT_FIRED", proc.stdout)
+
+    def _run_upgrade_kubectl_harness(self, fail_download: bool):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = os.path.join(tmpdir, "policy.json")
+            hardening_stub = os.path.join(tmpdir, "box-hardening.sh")
+            hardening_log = os.path.join(tmpdir, "hardening.log")
+            work_tmp = os.path.join(tmpdir, "work-tmp")
+            mock_bin = os.path.join(tmpdir, "mock-bin")
+            sys_bin = os.path.join(tmpdir, "sys-bin")
+            kubectl_dest = os.path.join(tmpdir, "installed-kubectl")
+            upgrade_copy = os.path.join(tmpdir, "upgrade-tools.sh")
+            os.makedirs(work_tmp, exist_ok=True)
+            os.makedirs(mock_bin, exist_ok=True)
+            os.makedirs(sys_bin, exist_ok=True)
+
+            with open(policy_path, "w", encoding="utf-8") as f:
+                json.dump({"agentUser": {"name": "agent"}, "packages": {"dotnetChannels": []}}, f)
+            with open(hardening_stub, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'echo "open=${{BOX_MAINTENANCE_EGRESS_OPEN:-0}}" >> "{self._posix_expr(hardening_log)}"\n'
+                )
+            os.chmod(hardening_stub, 0o755)
+
+            for util in (
+                "awk", "bash", "cat", "chmod", "chown", "cp", "dirname", "echo", "env",
+                "find", "grep", "head", "ln", "mkdir", "mktemp", "mv",
+                "printf", "python3", "readlink", "rm", "sed", "sha256sum", "tail",
+                "tar", "tr", "uname", "wc",
+            ):
+                resolved = shutil.which(util)
+                if resolved:
+                    os.symlink(resolved, os.path.join(sys_bin, util))
+
+            with open(os.path.join(mock_bin, "install"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    'src="${*: -2:1}"\n'
+                    'dst="${*: -1}"\n'
+                    'cp "${src}" "${dst}"\n'
+                    'chmod 0755 "${dst}"\n'
+                )
+            with open(os.path.join(mock_bin, "id"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\necho 0\n")
+            with open(os.path.join(mock_bin, "dpkg"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("#!/usr/bin/env bash\necho amd64\n")
+            with open(os.path.join(mock_bin, "kubectl"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'if [[ -x "{self._posix_expr(kubectl_dest)}" ]]; then exec "{self._posix_expr(kubectl_dest)}" "$@"; fi\n'
+                    "echo '  gitVersion: v1.30.0'\n"
+                )
+            with open(os.path.join(mock_bin, "curl"), "w", encoding="utf-8", newline="\n") as f:
+                if fail_download:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        'url="${*: -1}"\n'
+                        'if [[ "${url}" == *"stable.txt"* ]]; then echo "v1.31.0"; exit 0; fi\n'
+                        "exit 22\n"
+                    )
+                else:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        "set -euo pipefail\n"
+                        'url="${*: -1}"\n'
+                        'out=""\n'
+                        'while [[ $# -gt 0 ]]; do\n'
+                        '  case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac\n'
+                        "done\n"
+                        f'payload_file="{self._posix_expr(os.path.join(tmpdir, "kubectl-payload"))}"\n'
+                        'cat > "${payload_file}" <<\'KUBE\'\n'
+                        "#!/usr/bin/env bash\n"
+                        "echo '  gitVersion: v1.31.0'\n"
+                        "KUBE\n"
+                        'if [[ "${url}" == *"stable.txt"* ]]; then echo "v1.31.0"; exit 0; fi\n'
+                        'if [[ "${url}" == *".sha256" ]]; then\n'
+                        '  sha256sum "${payload_file}" | awk \'{print $1}\' > "${out}"\n'
+                        "  exit 0\n"
+                        "fi\n"
+                        'cp "${payload_file}" "${out}"\n'
+                    )
+            for name in ("install", "id", "dpkg", "kubectl", "curl"):
+                os.chmod(os.path.join(mock_bin, name), 0o755)
+
+            content = (
+                self.upgrade_text
+                .replace("/etc/wsl-agent-sandbox/policy.json", self._posix_expr(policy_path))
+                .replace("/usr/local/sbin/box-hardening.sh", self._posix_expr(hardening_stub))
+                .replace("/usr/local/aws-cli", os.path.join(self._posix_expr(tmpdir), "missing-aws"))
+                .replace("/usr/local/share/dotnet", os.path.join(self._posix_expr(tmpdir), "missing-dotnet"))
+                .replace("/usr/local/bin/kubectl", self._posix_expr(kubectl_dest))
+                .replace('"/home/${AGENT_NAME}/.cargo/bin/rustup"', f'"{self._posix_expr(tmpdir)}/missing-rustup"')
+            )
+            with open(upgrade_copy, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content)
+            os.chmod(upgrade_copy, 0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{self._posix_expr(mock_bin)}:{self._posix_expr(sys_bin)}"
+            env["TMPDIR"] = self._posix_expr(work_tmp)
+            proc = subprocess.run(
+                ["bash", self._posix_expr(upgrade_copy), "toolchains"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            leftovers = os.listdir(work_tmp)
+            with open(hardening_log, encoding="utf-8") as f:
+                hardening_calls = f.read().splitlines()
+            return proc, leftovers, hardening_calls
+
+    def test_upgrade_tools_mid_run_curl_failure_cleans_tmpdir_and_fires_outer_exit_trap(self):
+        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(fail_download=True)
+        self.assertNotEqual(proc.returncode, 0, "Expected curl failure to abort upgrade-tools.sh")
+        self.assertEqual(leftovers, [], f"Leaked temp entries in TMPDIR: {leftovers}")
+        self.assertEqual(hardening_calls, ["open=1", "open=0"])
+
+    def test_upgrade_tools_subshell_preserves_parent_version_deltas_and_cleans_tmpdir(self):
+        proc, leftovers, hardening_calls = self._run_upgrade_kubectl_harness(fail_download=False)
+        self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+        self.assertEqual(leftovers, [], f"Leaked temp entries in TMPDIR: {leftovers}")
+        self.assertEqual(hardening_calls, ["open=1", "open=0"])
+        self.assertIn("kubectl: v1.30.0 -> v1.31.0", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

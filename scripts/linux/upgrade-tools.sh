@@ -299,13 +299,15 @@ if has_scope "toolchains"; then
   fi
   if command -v kubectl >/dev/null 2>&1; then
     record_ver "kubectl" "kubectl version --client --output=yaml 2>/dev/null | grep -m1 gitVersion | awk '{print \$2}'" "before"
-    K8S_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
-    TMP_DIR="$(mktemp -d)"
-    curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl" -o "${TMP_DIR}/kubectl"
-    curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl.sha256" -o "${TMP_DIR}/kubectl.sha256"
-    (cd "${TMP_DIR}" && echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check -)
-    install -o root -g root -m 0755 "${TMP_DIR}/kubectl" /usr/local/bin/kubectl
-    rm -rf "${TMP_DIR}"
+    (
+      K8S_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+      tmp_dir="$(mktemp -d)"
+      trap 'rm -rf "${tmp_dir}"' EXIT
+      curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl" -o "${tmp_dir}/kubectl"
+      curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl.sha256" -o "${tmp_dir}/kubectl.sha256"
+      (cd "${tmp_dir}" && echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check -)
+      install -o root -g root -m 0755 "${tmp_dir}/kubectl" /usr/local/bin/kubectl
+    )
     record_ver "kubectl" "kubectl version --client --output=yaml 2>/dev/null | grep -m1 gitVersion | awk '{print \$2}'" "after"
   fi
   if command -v upctl >/dev/null 2>&1; then
@@ -313,18 +315,20 @@ if has_scope "toolchains"; then
     record_ver "upctl" "upctl version 2>/dev/null | grep -m1 'Version:' | awk '{print \$2}'" "before"
     UPCTL_ARCH="x86_64"
     [[ "${ARCH}" == "arm64" ]] && UPCTL_ARCH="arm64"
-    TMP_DIR="$(mktemp -d)"
-    RELEASE_JSON="$(fetch_github_latest_json "UpCloudLtd/upcloud-cli")"
-    ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${UPCTL_ARCH}.tar.gz')))")"
-    CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
-    ASSET_NAME="$(basename "${ASSET_URL}")"
-    curl -fsSL "${ASSET_URL}" -o "${TMP_DIR}/${ASSET_NAME}"
-    curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
-    (cd "${TMP_DIR}" && sha256sum -c --ignore-missing checksums.txt)
-    tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
-    UPCTL_BIN="$(find "${TMP_DIR}" -maxdepth 3 -type f -name upctl | head -n 1)"
-    install -o root -g root -m 0755 "${UPCTL_BIN}" /usr/local/bin/upctl
-    rm -rf "${TMP_DIR}"
+    (
+      tmp_dir="$(mktemp -d)"
+      trap 'rm -rf "${tmp_dir}"' EXIT
+      RELEASE_JSON="$(fetch_github_latest_json "UpCloudLtd/upcloud-cli")"
+      ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${UPCTL_ARCH}.tar.gz')))")"
+      CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
+      ASSET_NAME="$(basename "${ASSET_URL}")"
+      curl -fsSL "${ASSET_URL}" -o "${tmp_dir}/${ASSET_NAME}"
+      curl -fsSL "${CHECKSUMS_URL}" -o "${tmp_dir}/checksums.txt"
+      (cd "${tmp_dir}" && sha256sum -c --ignore-missing checksums.txt)
+      tar -xzf "${tmp_dir}/${ASSET_NAME}" -C "${tmp_dir}"
+      UPCTL_BIN="$(find "${tmp_dir}" -maxdepth 3 -type f -name upctl | head -n 1)"
+      install -o root -g root -m 0755 "${UPCTL_BIN}" /usr/local/bin/upctl
+    )
     # shellcheck disable=SC2016 # $2 expands inside inner subshell awk
     record_ver "upctl" "upctl version 2>/dev/null | grep -m1 'Version:' | awk '{print \$2}'" "after"
   fi
@@ -332,32 +336,36 @@ if has_scope "toolchains"; then
     record_ver "jira" "jira version" "before"
     JIRA_ARCH="x86_64"
     [[ "${ARCH}" == "arm64" ]] && JIRA_ARCH="arm64"
-    TMP_DIR="$(mktemp -d)"
-    RELEASE_JSON="$(fetch_github_latest_json "ankitpokhrel/jira-cli")"
-    ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${JIRA_ARCH}.tar.gz')))")"
-    CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
-    ASSET_NAME="$(basename "${ASSET_URL}")"
-    curl -fsSL "${ASSET_URL}" -o "${TMP_DIR}/${ASSET_NAME}"
-    curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
-    (cd "${TMP_DIR}" && sha256sum -c --ignore-missing checksums.txt)
-    tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
-    JIRA_BIN="$(find "${TMP_DIR}" -maxdepth 3 -type f -name jira | head -n 1)"
-    install -o root -g root -m 0755 "${JIRA_BIN}" /usr/local/bin/jira
-    rm -rf "${TMP_DIR}"
+    (
+      tmp_dir="$(mktemp -d)"
+      trap 'rm -rf "${tmp_dir}"' EXIT
+      RELEASE_JSON="$(fetch_github_latest_json "ankitpokhrel/jira-cli")"
+      ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${JIRA_ARCH}.tar.gz')))")"
+      CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
+      ASSET_NAME="$(basename "${ASSET_URL}")"
+      curl -fsSL "${ASSET_URL}" -o "${tmp_dir}/${ASSET_NAME}"
+      curl -fsSL "${CHECKSUMS_URL}" -o "${tmp_dir}/checksums.txt"
+      (cd "${tmp_dir}" && sha256sum -c --ignore-missing checksums.txt)
+      tar -xzf "${tmp_dir}/${ASSET_NAME}" -C "${tmp_dir}"
+      JIRA_BIN="$(find "${tmp_dir}" -maxdepth 3 -type f -name jira | head -n 1)"
+      install -o root -g root -m 0755 "${JIRA_BIN}" /usr/local/bin/jira
+    )
     record_ver "jira" "jira version" "after"
   fi
   if command -v helm >/dev/null 2>&1; then
     record_ver "helm" "helm version --short" "before"
     log "Updating Helm (${ARCH}) with SHA256 verification..."
-    TMP_DIR="$(mktemp -d)"
-    HELM_VER="$(resolve_helm_latest_version)"
-    HELM_TAR="helm-${HELM_VER}-linux-${ARCH}.tar.gz"
-    curl -fsSL "https://get.helm.sh/${HELM_TAR}" -o "${TMP_DIR}/${HELM_TAR}"
-    curl -fsSL "https://get.helm.sh/${HELM_TAR}.sha256sum" -o "${TMP_DIR}/${HELM_TAR}.sha256sum"
-    (cd "${TMP_DIR}" && sha256sum --check "${HELM_TAR}.sha256sum")
-    tar -xzf "${TMP_DIR}/${HELM_TAR}" -C "${TMP_DIR}"
-    install -o root -g root -m 0755 "${TMP_DIR}/linux-${ARCH}/helm" /usr/local/bin/helm
-    rm -rf "${TMP_DIR}"
+    (
+      tmp_dir="$(mktemp -d)"
+      trap 'rm -rf "${tmp_dir}"' EXIT
+      HELM_VER="$(resolve_helm_latest_version)"
+      HELM_TAR="helm-${HELM_VER}-linux-${ARCH}.tar.gz"
+      curl -fsSL "https://get.helm.sh/${HELM_TAR}" -o "${tmp_dir}/${HELM_TAR}"
+      curl -fsSL "https://get.helm.sh/${HELM_TAR}.sha256sum" -o "${tmp_dir}/${HELM_TAR}.sha256sum"
+      (cd "${tmp_dir}" && sha256sum --check "${HELM_TAR}.sha256sum")
+      tar -xzf "${tmp_dir}/${HELM_TAR}" -C "${tmp_dir}"
+      install -o root -g root -m 0755 "${tmp_dir}/linux-${ARCH}/helm" /usr/local/bin/helm
+    )
     record_ver "helm" "helm version --short" "after"
   fi
   if command -v npm >/dev/null 2>&1 && npm list -g --depth=0 playwright >/dev/null 2>&1; then
