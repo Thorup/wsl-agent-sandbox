@@ -465,6 +465,36 @@ function Read-BoxConfig {
     return $cfg
 }
 
+function Test-IsBoxJsonArray {
+    param($Value)
+    return ($null -ne $Value) -and ($Value -is [System.Collections.IEnumerable]) -and ($Value -isnot [string]) -and (-not (Test-IsBoxJsonObject $Value))
+}
+
+function Read-RequiredBoxProperty {
+    param(
+        [Parameter(Mandatory)]$Object,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$FullPath,
+        [Parameter(Mandatory)][ref]$Value
+    )
+    if (-not (Read-BoxObjectProperty -Object $Object -Name $Name -Value $Value) -or $null -eq $Value.Value) {
+        throw "Missing required property '$FullPath'."
+    }
+}
+
+function Read-RequiredBoxArrayProperty {
+    param(
+        [Parameter(Mandatory)]$Object,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$FullPath,
+        [Parameter(Mandatory)][ref]$Value
+    )
+    Read-RequiredBoxProperty -Object $Object -Name $Name -FullPath $FullPath -Value $Value
+    if (-not (Test-IsBoxJsonArray $Value.Value)) {
+        throw "$FullPath must be an array."
+    }
+}
+
 function Assert-BoxConfigValid {
     param(
         [Parameter(Mandatory)]$Config
@@ -476,31 +506,31 @@ function Assert-BoxConfigValid {
     ) -SectionName 'box.json root'
 
     $distroNameVal = $null
-    [void](Read-BoxObjectProperty -Object $Config -Name 'distroName' -Value ([ref]$distroNameVal))
+    Read-RequiredBoxProperty -Object $Config -Name 'distroName' -FullPath 'distroName' -Value ([ref]$distroNameVal)
     if ($distroNameVal -isnot [string] -or -not $distroNameVal -or $distroNameVal -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$') {
         throw "Invalid distroName '$distroNameVal'. Must match ^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$."
     }
 
     $installDirVal = $null
-    [void](Read-BoxObjectProperty -Object $Config -Name 'installDir' -Value ([ref]$installDirVal))
+    Read-RequiredBoxProperty -Object $Config -Name 'installDir' -FullPath 'installDir' -Value ([ref]$installDirVal)
     if ($installDirVal -isnot [string] -or [string]::IsNullOrWhiteSpace($installDirVal)) {
         throw "installDir must be non-empty."
     }
 
     $agentUserObj = $null
-    if (-not (Read-BoxObjectProperty -Object $Config -Name 'agentUser' -Value ([ref]$agentUserObj)) -or -not $agentUserObj) {
+    if (-not (Read-BoxObjectProperty -Object $Config -Name 'agentUser' -Value ([ref]$agentUserObj)) -or -not (Test-IsBoxJsonObject $agentUserObj)) {
         throw "agentUser section is required."
     }
     Assert-AllowedProperties -Object $agentUserObj -Allowed @('name', 'uid', 'gid') -SectionName 'agentUser'
     $agentUserName = $null
-    [void](Read-BoxObjectProperty -Object $agentUserObj -Name 'name' -Value ([ref]$agentUserName))
+    Read-RequiredBoxProperty -Object $agentUserObj -Name 'name' -FullPath 'agentUser.name' -Value ([ref]$agentUserName)
     if ($agentUserName -isnot [string] -or $agentUserName -notmatch '^[a-z_][a-z0-9_-]{0,31}$' -or $agentUserName -eq 'root') {
         throw "Invalid agentUser.name '$agentUserName'. Must be a valid non-root Linux username."
     }
     $agentUidVal = $null
     $agentGidVal = $null
-    [void](Read-BoxObjectProperty -Object $agentUserObj -Name 'uid' -Value ([ref]$agentUidVal))
-    [void](Read-BoxObjectProperty -Object $agentUserObj -Name 'gid' -Value ([ref]$agentGidVal))
+    Read-RequiredBoxProperty -Object $agentUserObj -Name 'uid' -FullPath 'agentUser.uid' -Value ([ref]$agentUidVal)
+    Read-RequiredBoxProperty -Object $agentUserObj -Name 'gid' -FullPath 'agentUser.gid' -Value ([ref]$agentGidVal)
     $uid = [int]$agentUidVal
     $gid = [int]$agentGidVal
     if ($uid -lt 10000 -or $uid -gt 60000) {
@@ -511,25 +541,37 @@ function Assert-BoxConfigValid {
     }
 
     $imageObj = $null
-    if (-not (Read-BoxObjectProperty -Object $Config -Name 'image' -Value ([ref]$imageObj)) -or -not $imageObj) {
+    if (-not (Read-BoxObjectProperty -Object $Config -Name 'image' -Value ([ref]$imageObj)) -or -not (Test-IsBoxJsonObject $imageObj)) {
         throw "image section is required."
     }
     Assert-AllowedProperties -Object $imageObj -Allowed @('release', 'arch', 'url', 'sha256', 'cacheDir') -SectionName 'image'
+    $imageRelease = $null
+    Read-RequiredBoxProperty -Object $imageObj -Name 'release' -FullPath 'image.release' -Value ([ref]$imageRelease)
+    if ($imageRelease -isnot [string]) {
+        throw "image.release must be a string."
+    }
     $imageArch = $null
-    [void](Read-BoxObjectProperty -Object $imageObj -Name 'arch' -Value ([ref]$imageArch))
+    Read-RequiredBoxProperty -Object $imageObj -Name 'arch' -FullPath 'image.arch' -Value ([ref]$imageArch)
     if ($imageArch -isnot [string] -or $imageArch -notin @('amd64', 'arm64')) {
         throw "image.arch must be 'amd64' or 'arm64'."
+    }
+    $imageCacheDir = $null
+    Read-RequiredBoxProperty -Object $imageObj -Name 'cacheDir' -FullPath 'image.cacheDir' -Value ([ref]$imageCacheDir)
+    if ($imageCacheDir -isnot [string]) {
+        throw "image.cacheDir must be a string."
     }
 
     # Validate sharedFolders
     $seenNames = @{}
     $sharedFoldersVal = $null
-    [void](Read-BoxObjectProperty -Object $Config -Name 'sharedFolders' -Value ([ref]$sharedFoldersVal))
+    Read-RequiredBoxArrayProperty -Object $Config -Name 'sharedFolders' -FullPath 'sharedFolders' -Value ([ref]$sharedFoldersVal)
     foreach ($sf in @($sharedFoldersVal)) {
-        if ($null -eq $sf) { continue }
+        if (-not (Test-IsBoxJsonObject $sf)) {
+            throw "sharedFolders entry must be an object."
+        }
         Assert-AllowedProperties -Object $sf -Allowed @('name', 'windowsPath', 'mode', 'allowDockerBind') -SectionName 'sharedFolders[*]'
         $sfName = $null
-        [void](Read-BoxObjectProperty -Object $sf -Name 'name' -Value ([ref]$sfName))
+        Read-RequiredBoxProperty -Object $sf -Name 'name' -FullPath 'sharedFolders[*].name' -Value ([ref]$sfName)
         if ($sfName -isnot [string] -or -not $sfName -or $sfName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') {
             throw "Invalid sharedFolders entry name '$sfName'."
         }
@@ -540,7 +582,7 @@ function Assert-BoxConfigValid {
 
         # Refuse mounting an entire Windows drive root (e.g. C:\ or C:)
         $sfWinPath = $null
-        [void](Read-BoxObjectProperty -Object $sf -Name 'windowsPath' -Value ([ref]$sfWinPath))
+        Read-RequiredBoxProperty -Object $sf -Name 'windowsPath' -FullPath "sharedFolders['$sfName'].windowsPath" -Value ([ref]$sfWinPath)
         if ($sfWinPath -is [string] -and $sfWinPath.TrimEnd('\') -match '^[A-Za-z]:$') {
             throw "Refusing to share entire Windows drive root '$sfWinPath'. Share a specific subdirectory instead."
         }
@@ -548,7 +590,7 @@ function Assert-BoxConfigValid {
             throw "sharedFolders '$sfName' windowsPath '$sfWinPath' must be an absolute Windows subdirectory path (e.g. C:\path\to\folder)."
         }
         $sfMode = $null
-        [void](Read-BoxObjectProperty -Object $sf -Name 'mode' -Value ([ref]$sfMode))
+        Read-RequiredBoxProperty -Object $sf -Name 'mode' -FullPath "sharedFolders['$sfName'].mode" -Value ([ref]$sfMode)
         if ($sfMode -isnot [string] -or $sfMode -notin @('ro', 'rw')) {
             throw "sharedFolders '$sfName' mode '$sfMode' must be 'ro' or 'rw'."
         }
@@ -562,37 +604,42 @@ function Assert-BoxConfigValid {
 
     # Validate network
     $networkObj = $null
-    if (-not (Read-BoxObjectProperty -Object $Config -Name 'network' -Value ([ref]$networkObj)) -or -not $networkObj) {
+    if (-not (Read-BoxObjectProperty -Object $Config -Name 'network' -Value ([ref]$networkObj)) -or -not (Test-IsBoxJsonObject $networkObj)) {
         throw "network section is required."
     }
     Assert-AllowedProperties -Object $networkObj -Allowed @('blockHostAndLan', 'allowedHostPorts', 'blockedCidrs', 'logDrops', 'egressMode', 'allowedDomains') -SectionName 'network'
-    foreach ($netBoolProp in @('blockHostAndLan', 'logDrops')) {
-        $netBoolVal = $null
-        if (Read-BoxObjectProperty -Object $networkObj -Name $netBoolProp -Value ([ref]$netBoolVal)) {
-            if ($null -ne $netBoolVal -and $netBoolVal -isnot [bool]) {
-                throw "network.$netBoolProp must be a boolean."
-            }
+    $blockHostVal = $null
+    Read-RequiredBoxProperty -Object $networkObj -Name 'blockHostAndLan' -FullPath 'network.blockHostAndLan' -Value ([ref]$blockHostVal)
+    if ($blockHostVal -isnot [bool]) {
+        throw "network.blockHostAndLan must be a boolean."
+    }
+    $logDropsVal = $null
+    if (Read-BoxObjectProperty -Object $networkObj -Name 'logDrops' -Value ([ref]$logDropsVal)) {
+        if ($null -ne $logDropsVal -and $logDropsVal -isnot [bool]) {
+            throw "network.logDrops must be a boolean."
         }
     }
     $allowedHostPortsVal = $null
-    [void](Read-BoxObjectProperty -Object $networkObj -Name 'allowedHostPorts' -Value ([ref]$allowedHostPortsVal))
+    Read-RequiredBoxArrayProperty -Object $networkObj -Name 'allowedHostPorts' -FullPath 'network.allowedHostPorts' -Value ([ref]$allowedHostPortsVal)
     foreach ($hp in @($allowedHostPortsVal)) {
-        if ($null -eq $hp) { continue }
+        if (-not (Test-IsBoxJsonObject $hp)) {
+            throw "network.allowedHostPorts entry must be an object."
+        }
         Assert-AllowedProperties -Object $hp -Allowed @('port', 'protocol', 'comment') -SectionName 'network.allowedHostPorts[*]'
         $hpPortVal = $null
-        [void](Read-BoxObjectProperty -Object $hp -Name 'port' -Value ([ref]$hpPortVal))
+        Read-RequiredBoxProperty -Object $hp -Name 'port' -FullPath 'network.allowedHostPorts[*].port' -Value ([ref]$hpPortVal)
         $port = [int]$hpPortVal
         if ($port -lt 1 -or $port -gt 65535) {
             throw "Invalid allowedHostPorts port '$hpPortVal'. Must be 1-65535."
         }
         $hpProtoVal = $null
-        [void](Read-BoxObjectProperty -Object $hp -Name 'protocol' -Value ([ref]$hpProtoVal))
+        Read-RequiredBoxProperty -Object $hp -Name 'protocol' -FullPath 'network.allowedHostPorts[*].protocol' -Value ([ref]$hpProtoVal)
         if ($hpProtoVal -isnot [string] -or $hpProtoVal -notin @('tcp', 'udp')) {
             throw "Invalid allowedHostPorts protocol '$hpProtoVal'. Must be 'tcp' or 'udp'."
         }
     }
     $blockedCidrsVal = $null
-    [void](Read-BoxObjectProperty -Object $networkObj -Name 'blockedCidrs' -Value ([ref]$blockedCidrsVal))
+    Read-RequiredBoxArrayProperty -Object $networkObj -Name 'blockedCidrs' -FullPath 'network.blockedCidrs' -Value ([ref]$blockedCidrsVal)
     foreach ($cidr in @($blockedCidrsVal)) {
         if (-not $cidr) { continue }
         if ($cidr -isnot [string] -or $cidr -notmatch '^[0-9a-fA-F:.]+/[0-9]{1,3}$') {
@@ -626,7 +673,7 @@ function Assert-BoxConfigValid {
 
     # Validate docker
     $dockerObj = $null
-    if (-not (Read-BoxObjectProperty -Object $Config -Name 'docker' -Value ([ref]$dockerObj)) -or -not $dockerObj) {
+    if (-not (Read-BoxObjectProperty -Object $Config -Name 'docker' -Value ([ref]$dockerObj)) -or -not (Test-IsBoxJsonObject $dockerObj)) {
         throw "docker section is required."
     }
     Assert-AllowedProperties -Object $dockerObj -Allowed @(
@@ -634,7 +681,14 @@ function Assert-BoxConfigValid {
         'allowPortBindings', 'forceLoopbackPortBindings', 'allowedPublishedPorts',
         'forceInternalNetwork', 'defaultLimits', 'maxLimits', 'allowedRegistries'
     ) -SectionName 'docker'
-    foreach ($dockerBoolProp in @('enabled', 'allowBuildKit', 'allowPortBindings', 'forceLoopbackPortBindings', 'forceInternalNetwork')) {
+    foreach ($reqDockerBoolProp in @('enabled', 'allowBuildKit')) {
+        $dockerBoolVal = $null
+        Read-RequiredBoxProperty -Object $dockerObj -Name $reqDockerBoolProp -FullPath "docker.$reqDockerBoolProp" -Value ([ref]$dockerBoolVal)
+        if ($dockerBoolVal -isnot [bool]) {
+            throw "docker.$reqDockerBoolProp must be a boolean."
+        }
+    }
+    foreach ($dockerBoolProp in @('allowPortBindings', 'forceLoopbackPortBindings', 'forceInternalNetwork')) {
         $dockerBoolVal = $null
         if (Read-BoxObjectProperty -Object $dockerObj -Name $dockerBoolProp -Value ([ref]$dockerBoolVal)) {
             if ($null -ne $dockerBoolVal -and $dockerBoolVal -isnot [bool]) {
@@ -643,7 +697,14 @@ function Assert-BoxConfigValid {
         }
     }
     $allowBindPrefixesVal = $null
-    [void](Read-BoxObjectProperty -Object $dockerObj -Name 'allowBindPrefixes' -Value ([ref]$allowBindPrefixesVal))
+    Read-RequiredBoxArrayProperty -Object $dockerObj -Name 'allowBindPrefixes' -FullPath 'docker.allowBindPrefixes' -Value ([ref]$allowBindPrefixesVal)
+    $allowCapAddVal = $null
+    Read-RequiredBoxArrayProperty -Object $dockerObj -Name 'allowCapAdd' -FullPath 'docker.allowCapAdd' -Value ([ref]$allowCapAddVal)
+    foreach ($cap in @($allowCapAddVal)) {
+        if ($cap -isnot [string] -or [string]::IsNullOrWhiteSpace($cap)) {
+            throw "Invalid docker.allowCapAdd entry '$cap'."
+        }
+    }
     $disallowedBindPrefixes = @(
         '/etc', '/root', '/proc', '/sys', '/dev', '/boot',
         '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32',
@@ -736,7 +797,7 @@ function Assert-BoxConfigValid {
 
     # Validate packages
     $packagesObj = $null
-    if (-not (Read-BoxObjectProperty -Object $Config -Name 'packages' -Value ([ref]$packagesObj)) -or -not $packagesObj) {
+    if (-not (Read-BoxObjectProperty -Object $Config -Name 'packages' -Value ([ref]$packagesObj)) -or -not (Test-IsBoxJsonObject $packagesObj)) {
         throw "packages section is required."
     }
     $packageInstallFlags = @(
@@ -779,7 +840,7 @@ function Assert-BoxConfigValid {
     }
 
     $aptVal = $null
-    [void](Read-BoxObjectProperty -Object $packagesObj -Name 'apt' -Value ([ref]$aptVal))
+    Read-RequiredBoxArrayProperty -Object $packagesObj -Name 'apt' -FullPath 'packages.apt' -Value ([ref]$aptVal)
     foreach ($pkg in @($aptVal)) {
         if (-not $pkg) { continue }
         if ($pkg -isnot [string] -or $pkg -notmatch '^[a-z0-9][a-z0-9+.-]+$') {
