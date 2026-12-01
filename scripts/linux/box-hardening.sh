@@ -353,18 +353,17 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
             lines.append(f"        ip6 daddr {{ {elems} }} udp dport 53 accept")
             lines.append(f"        ip6 daddr {{ {elems} }} tcp dport 53 accept")
 
-    if allowed_tcp:
-        ports = ", ".join(str(p) for p in allowed_tcp)
-        lines.append(f'        oifname "loopback0" tcp dport {{ {ports} }} accept')
+    for proto, allowed_ports in (("tcp", allowed_tcp), ("udp", allowed_udp)):
+        if not allowed_ports:
+            continue
+        ports = ", ".join(str(p) for p in allowed_ports)
+        lines.append(f'        oifname "loopback0" {proto} dport {{ {ports} }} accept')
         if host_v4:
             hosts = ", ".join(sorted(host_v4))
-            lines.append(f"        ip daddr {{ {hosts} }} tcp dport {{ {ports} }} accept")
-    if allowed_udp:
-        ports = ", ".join(str(p) for p in allowed_udp)
-        lines.append(f'        oifname "loopback0" udp dport {{ {ports} }} accept')
-        if host_v4:
-            hosts = ", ".join(sorted(host_v4))
-            lines.append(f"        ip daddr {{ {hosts} }} udp dport {{ {ports} }} accept")
+            lines.append(f"        ip daddr {{ {hosts} }} {proto} dport {{ {ports} }} accept")
+        if host_v6:
+            hosts6 = ", ".join(sorted(host_v6))
+            lines.append(f"        ip6 daddr {{ {hosts6} }} {proto} dport {{ {ports} }} accept")
 
     if block_host_and_lan:
         lines.append(f'        oifname "loopback0" {drop_action}')
