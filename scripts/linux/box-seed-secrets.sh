@@ -236,7 +236,7 @@ def rebuild_secrets_env():
             with open(path, "r", encoding="utf-8") as f:
                 parts.append(f.read().rstrip())
     parts.append(
-        '# Load interactive/persistent profile overrides (use-gcloud / use-aws)\n'
+        '# Load interactive/persistent profile overrides (use-gcloud / use-aws / use-github)\n'
         'if [ -r "$HOME/.config/wsl-agent-sandbox/active-overrides.env" ]; then\n'
         '  . "$HOME/.config/wsl-agent-sandbox/active-overrides.env"\n'
         'fi'

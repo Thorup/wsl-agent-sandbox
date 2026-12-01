@@ -178,6 +178,8 @@ class TestBoxSyncContext(unittest.TestCase):
             with open(skill_path, "r", encoding="utf-8") as f:
                 skill_text = f.read()
             self.assertTrue(skill_text.startswith("---\nname: wsl-agent-sandbox\n"))
+            frontmatter = skill_text.split("---\n", 2)[1]
+            self.assertIn("use-github", frontmatter)
             self.assertIn("use-gcloud <name-or-project-id>", skill_text)
             self.assertIn("use-aws <profile-name>", skill_text)
 
