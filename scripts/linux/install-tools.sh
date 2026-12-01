@@ -175,14 +175,14 @@ fi
 if [[ "${INSTALL_KUBECTL}" == "1" ]] && ! command -v kubectl >/dev/null 2>&1; then
   log "Installing kubectl (${ARCH}) with SHA256 verification..."
   K8S_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl" -o "${TMP_DIR}/kubectl"
-  curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl.sha256" -o "${TMP_DIR}/kubectl.sha256"
-  (cd "${TMP_DIR}" && echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check -)
-  install -o root -g root -m 0755 "${TMP_DIR}/kubectl" /usr/local/bin/kubectl
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl" -o "${tmp_dir}/kubectl"
+    curl -fsSL "https://dl.k8s.io/release/${K8S_VER}/bin/linux/${ARCH}/kubectl.sha256" -o "${tmp_dir}/kubectl.sha256"
+    (cd "${tmp_dir}" && echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check -)
+    install -o root -g root -m 0755 "${tmp_dir}/kubectl" /usr/local/bin/kubectl
+  )
   log "Installed kubectl ${K8S_VER}."
 fi
 
@@ -193,13 +193,13 @@ if [[ "${INSTALL_AWS}" == "1" ]] && ! command -v aws >/dev/null 2>&1; then
     AWS_ARCH="aarch64"
   fi
   log "Installing AWS CLI v2 (${AWS_ARCH})..."
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o "${TMP_DIR}/awscliv2.zip"
-  unzip -q "${TMP_DIR}/awscliv2.zip" -d "${TMP_DIR}"
-  "${TMP_DIR}/aws/install" --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o "${tmp_dir}/awscliv2.zip"
+    unzip -q "${tmp_dir}/awscliv2.zip" -d "${tmp_dir}"
+    "${tmp_dir}/aws/install" --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update
+  )
   log "Installed $(aws --version 2>&1)."
 fi
 
@@ -223,26 +223,27 @@ install_dotnet_toolchains() {
   local install_dir="${2:-/usr/local/share/dotnet}"
   local bin_link="${3:-/usr/local/bin/dotnet}"
   local installer_url="${4:-https://dot.net/v1/dotnet-install.sh}"
-  local dotnet_bin="${install_dir}/dotnet"
-  local installer_bin=""
-  DOTNET_TMP_DIR=""
-  trap 'rm -rf "${DOTNET_TMP_DIR:-}"' EXIT
+  (
+    local dotnet_bin="${install_dir}/dotnet"
+    local installer_bin=""
+    local tmp_dir=""
+    trap 'rm -rf "${tmp_dir:-}"' EXIT
 
-  if [[ ! -x "${dotnet_bin}" ]]; then
-    log "Installing .NET SDK (LTS) to ${install_dir}..."
-    DOTNET_TMP_DIR="$(mktemp -d)"
-    installer_bin="${DOTNET_TMP_DIR}/dotnet-install.sh"
-    curl -fsSL "${installer_url}" -o "${installer_bin}"
-    chmod +x "${installer_bin}"
-    mkdir -p "${install_dir}"
-    "${installer_bin}" --channel LTS --install-dir "${install_dir}" --no-path
-    ln -sf "${dotnet_bin}" "${bin_link}"
-    log "Installed .NET SDK $("${bin_link}" --version 2>&1)."
-  fi
+    if [[ ! -x "${dotnet_bin}" ]]; then
+      log "Installing .NET SDK (LTS) to ${install_dir}..."
+      tmp_dir="$(mktemp -d)"
+      installer_bin="${tmp_dir}/dotnet-install.sh"
+      curl -fsSL "${installer_url}" -o "${installer_bin}"
+      chmod +x "${installer_bin}"
+      mkdir -p "${install_dir}"
+      "${installer_bin}" --channel LTS --install-dir "${install_dir}" --no-path
+      ln -sf "${dotnet_bin}" "${bin_link}"
+      log "Installed .NET SDK $("${bin_link}" --version 2>&1)."
+    fi
 
-  # 7b. Optional side-by-side .NET SDK channels (e.g., ["8.0"])
-  local -a dotnet_channels=()
-  mapfile -t dotnet_channels < <(python3 -c '
+    # 7b. Optional side-by-side .NET SDK channels (e.g., ["8.0"])
+    local -a dotnet_channels=()
+    mapfile -t dotnet_channels < <(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 channels = d.get("packages", {}).get("dotnetChannels")
@@ -256,39 +257,37 @@ for ch in channels:
         print(str(ch))
 ' "${policy_file}")
 
-  if [[ "${#dotnet_channels[@]}" -gt 0 ]]; then
-    local installed_sdks=""
-    if [[ -x "${dotnet_bin}" ]]; then
-      installed_sdks="$("${dotnet_bin}" --list-sdks 2>/dev/null || true)"
+    if [[ "${#dotnet_channels[@]}" -gt 0 ]]; then
+      local installed_sdks=""
+      if [[ -x "${dotnet_bin}" ]]; then
+        installed_sdks="$("${dotnet_bin}" --list-sdks 2>/dev/null || true)"
+      fi
+
+      local ch escaped_ch
+      for ch in "${dotnet_channels[@]}"; do
+        if [[ ! "${ch}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          log "WARN: skipping invalid packages.dotnetChannels entry '${ch}' (expected '<major>.<minor>', e.g. '8.0')."
+          continue
+        fi
+        escaped_ch="${ch//./\\.}"
+        if printf '%s\n' "${installed_sdks}" | grep -qE "^${escaped_ch}\."; then
+          continue
+        fi
+        log "Installing additional .NET SDK channel ${ch} to ${install_dir}..."
+        if [[ -z "${installer_bin}" ]]; then
+          tmp_dir="$(mktemp -d)"
+          installer_bin="${tmp_dir}/dotnet-install.sh"
+          curl -fsSL "${installer_url}" -o "${installer_bin}"
+          chmod +x "${installer_bin}"
+        fi
+        mkdir -p "${install_dir}"
+        "${installer_bin}" --channel "${ch}" --install-dir "${install_dir}" --no-path
+        ln -sf "${dotnet_bin}" "${bin_link}"
+        installed_sdks="$("${dotnet_bin}" --list-sdks 2>/dev/null || true)"
+        log "Installed .NET SDK channel ${ch}."
+      done
     fi
-
-    local ch escaped_ch
-    for ch in "${dotnet_channels[@]}"; do
-      if [[ ! "${ch}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-        log "WARN: skipping invalid packages.dotnetChannels entry '${ch}' (expected '<major>.<minor>', e.g. '8.0')."
-        continue
-      fi
-      escaped_ch="${ch//./\\.}"
-      if printf '%s\n' "${installed_sdks}" | grep -qE "^${escaped_ch}\."; then
-        continue
-      fi
-      log "Installing additional .NET SDK channel ${ch} to ${install_dir}..."
-      if [[ -z "${installer_bin}" ]]; then
-        DOTNET_TMP_DIR="$(mktemp -d)"
-        installer_bin="${DOTNET_TMP_DIR}/dotnet-install.sh"
-        curl -fsSL "${installer_url}" -o "${installer_bin}"
-        chmod +x "${installer_bin}"
-      fi
-      mkdir -p "${install_dir}"
-      "${installer_bin}" --channel "${ch}" --install-dir "${install_dir}" --no-path
-      ln -sf "${dotnet_bin}" "${bin_link}"
-      installed_sdks="$("${dotnet_bin}" --list-sdks 2>/dev/null || true)"
-      log "Installed .NET SDK channel ${ch}."
-    done
-  fi
-
-  rm -rf "${DOTNET_TMP_DIR:-}"
-  trap - EXIT
+  )
 }
 
 if [[ "${INSTALL_DOTNET}" == "1" ]]; then
@@ -310,20 +309,20 @@ if [[ "${INSTALL_UPCTL}" == "1" ]] && ! command -v upctl >/dev/null 2>&1; then
     UPCTL_ARCH="arm64"
   fi
   log "Installing UpCloud CLI (upctl, ${UPCTL_ARCH}) with SHA256 verification..."
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  RELEASE_JSON="$(fetch_github_latest_json "UpCloudLtd/upcloud-cli")"
-  ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${UPCTL_ARCH}.tar.gz')))")"
-  CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
-  ASSET_NAME="$(basename "${ASSET_URL}")"
-  curl -fsSL "${ASSET_URL}" -o "${TMP_DIR}/${ASSET_NAME}"
-  curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
-  (cd "${TMP_DIR}" && sha256sum -c --ignore-missing checksums.txt)
-  tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
-  UPCTL_BIN="$(find "${TMP_DIR}" -maxdepth 3 -type f -name upctl | head -n 1)"
-  install -o root -g root -m 0755 "${UPCTL_BIN}" /usr/local/bin/upctl
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    RELEASE_JSON="$(fetch_github_latest_json "UpCloudLtd/upcloud-cli")"
+    ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${UPCTL_ARCH}.tar.gz')))")"
+    CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
+    ASSET_NAME="$(basename "${ASSET_URL}")"
+    curl -fsSL "${ASSET_URL}" -o "${tmp_dir}/${ASSET_NAME}"
+    curl -fsSL "${CHECKSUMS_URL}" -o "${tmp_dir}/checksums.txt"
+    (cd "${tmp_dir}" && sha256sum -c --ignore-missing checksums.txt)
+    tar -xzf "${tmp_dir}/${ASSET_NAME}" -C "${tmp_dir}"
+    UPCTL_BIN="$(find "${tmp_dir}" -maxdepth 3 -type f -name upctl | head -n 1)"
+    install -o root -g root -m 0755 "${UPCTL_BIN}" /usr/local/bin/upctl
+  )
   log "Installed $(/usr/local/bin/upctl version 2>&1 | head -n 1)."
 fi
 
@@ -382,20 +381,20 @@ if [[ "${INSTALL_JIRA}" == "1" ]] && ! command -v jira >/dev/null 2>&1; then
     JIRA_ARCH="arm64"
   fi
   log "Installing Jira CLI (jira, ${JIRA_ARCH}) with SHA256 verification..."
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  RELEASE_JSON="$(fetch_github_latest_json "ankitpokhrel/jira-cli")"
-  ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${JIRA_ARCH}.tar.gz')))")"
-  CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
-  ASSET_NAME="$(basename "${ASSET_URL}")"
-  curl -fsSL "${ASSET_URL}" -o "${TMP_DIR}/${ASSET_NAME}"
-  curl -fsSL "${CHECKSUMS_URL}" -o "${TMP_DIR}/checksums.txt"
-  (cd "${TMP_DIR}" && sha256sum -c --ignore-missing checksums.txt)
-  tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}"
-  JIRA_BIN="$(find "${TMP_DIR}" -maxdepth 3 -type f -name jira | head -n 1)"
-  install -o root -g root -m 0755 "${JIRA_BIN}" /usr/local/bin/jira
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    RELEASE_JSON="$(fetch_github_latest_json "ankitpokhrel/jira-cli")"
+    ASSET_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('_linux_${JIRA_ARCH}.tar.gz')))")"
+    CHECKSUMS_URL="$(printf '%s' "${RELEASE_JSON}" | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('checksums.txt')))")"
+    ASSET_NAME="$(basename "${ASSET_URL}")"
+    curl -fsSL "${ASSET_URL}" -o "${tmp_dir}/${ASSET_NAME}"
+    curl -fsSL "${CHECKSUMS_URL}" -o "${tmp_dir}/checksums.txt"
+    (cd "${tmp_dir}" && sha256sum -c --ignore-missing checksums.txt)
+    tar -xzf "${tmp_dir}/${ASSET_NAME}" -C "${tmp_dir}"
+    JIRA_BIN="$(find "${tmp_dir}" -maxdepth 3 -type f -name jira | head -n 1)"
+    install -o root -g root -m 0755 "${JIRA_BIN}" /usr/local/bin/jira
+  )
   log "Installed $(/usr/local/bin/jira version 2>&1 | head -n 1)."
 fi
 
@@ -431,17 +430,17 @@ fi
 # 15. Helm (official release tarball with SHA256 verification)
 if [[ "${INSTALL_HELM}" == "1" ]] && ! command -v helm >/dev/null 2>&1; then
   log "Installing Helm (${ARCH}) with SHA256 verification..."
-  TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "${TMP_DIR}"' EXIT
-  HELM_VER="$(resolve_helm_latest_version)"
-  HELM_TAR="helm-${HELM_VER}-linux-${ARCH}.tar.gz"
-  curl -fsSL "https://get.helm.sh/${HELM_TAR}" -o "${TMP_DIR}/${HELM_TAR}"
-  curl -fsSL "https://get.helm.sh/${HELM_TAR}.sha256sum" -o "${TMP_DIR}/${HELM_TAR}.sha256sum"
-  (cd "${TMP_DIR}" && sha256sum --check "${HELM_TAR}.sha256sum")
-  tar -xzf "${TMP_DIR}/${HELM_TAR}" -C "${TMP_DIR}"
-  install -o root -g root -m 0755 "${TMP_DIR}/linux-${ARCH}/helm" /usr/local/bin/helm
-  rm -rf "${TMP_DIR}"
-  trap - EXIT
+  (
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "${tmp_dir}"' EXIT
+    HELM_VER="$(resolve_helm_latest_version)"
+    HELM_TAR="helm-${HELM_VER}-linux-${ARCH}.tar.gz"
+    curl -fsSL "https://get.helm.sh/${HELM_TAR}" -o "${tmp_dir}/${HELM_TAR}"
+    curl -fsSL "https://get.helm.sh/${HELM_TAR}.sha256sum" -o "${tmp_dir}/${HELM_TAR}.sha256sum"
+    (cd "${tmp_dir}" && sha256sum --check "${HELM_TAR}.sha256sum")
+    tar -xzf "${tmp_dir}/${HELM_TAR}" -C "${tmp_dir}"
+    install -o root -g root -m 0755 "${tmp_dir}/linux-${ARCH}/helm" /usr/local/bin/helm
+  )
   log "Installed $(/usr/local/bin/helm version --short 2>&1)."
 fi
 
