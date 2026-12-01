@@ -53,8 +53,7 @@
   "docker": {
     "enabled": true,
     "allowBindPrefixes": [
-      "/home/agent",
-      "/shared/workspace"
+      "/home/agent"
     ],
     "allowBuildKit": true,
     "allowCapAdd": [],
