@@ -403,6 +403,11 @@ class TestRepoContracts(unittest.TestCase):
             r"Copy-TextToWsl[^\n]*host_ips\.txt",
             "Invoke-Verify must not write host_ips.txt directly via Copy-TextToWsl",
         )
+        self.assertIn(
+            "MISSING_NC",
+            verify_body,
+            "Invoke-Verify mirrored loopback check must fail closed when nc is missing",
+        )
 
         # Invoke-Status and Invoke-Doctor must surface /run/box-root/mount-errors
         for fn_name in ("Invoke-Status", "Invoke-Doctor"):

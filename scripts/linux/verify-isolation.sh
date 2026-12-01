@@ -47,7 +47,11 @@ if [[ -r "${VERIFY_POLICY_FILE}" ]]; then
   CRED_PROXY_PORT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(int(d.get("credentialProxyPort", 3129)))' "${VERIFY_POLICY_FILE}" 2>/dev/null || echo "3129")"
 fi
 
-if command -v curl >/dev/null 2>&1 && nc -z -w 1 127.0.0.1 "${CRED_PROXY_PORT}" >/dev/null 2>&1; then
+if ! command -v nc >/dev/null 2>&1; then
+  fail "Required network probe binary 'nc' not found in PATH"
+elif ! command -v curl >/dev/null 2>&1; then
+  fail "Required HTTP probe binary 'curl' not found in PATH"
+elif nc -z -w 1 127.0.0.1 "${CRED_PROXY_PORT}" >/dev/null 2>&1; then
   UNAUTH_PROXY_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${CRED_PROXY_PORT}/claude/v1/messages" || echo "000")"
   if [[ "${UNAUTH_PROXY_CODE}" == "401" ]] || [[ "${UNAUTH_PROXY_CODE}" == "403" ]]; then
     pass "L7 credential-proxy rejects unauthenticated caller (HTTP ${UNAUTH_PROXY_CODE})"
@@ -196,7 +200,9 @@ else
 
   if [[ -n "${TARGET_IP}" ]]; then
     TEST_PORT="${HOST_TEST_PORT:-445}"
-    if nc -z -w 2 "${TARGET_IP}" "${TEST_PORT}" >/dev/null 2>&1; then
+    if ! command -v nc >/dev/null 2>&1; then
+      fail "Required network probe binary 'nc' not found in PATH"
+    elif nc -z -w 2 "${TARGET_IP}" "${TEST_PORT}" >/dev/null 2>&1; then
       fail "Agent was able to connect to Windows host ${TARGET_IP}:${TEST_PORT}!"
     else
       pass "Outbound connection from agent to Windows host ${TARGET_IP}:${TEST_PORT} blocked"
@@ -232,30 +238,41 @@ probe_dns_records() {
 }
 
 if [[ "${EGRESS_MODE}" == "allowlist" ]]; then
-  if curl --noproxy '*' -fsS --max-time 4 https://example.com >/dev/null 2>&1; then
+  if ! command -v curl >/dev/null 2>&1; then
+    fail "Required HTTP probe binary 'curl' not found in PATH"
+  elif curl --noproxy '*' -fsS --max-time 4 https://example.com >/dev/null 2>&1; then
     fail "Direct non-proxy internet access bypassed egress allowlist firewall!"
   else
     pass "Direct internet egress blocked in allowlist mode"
   fi
 
-  nc -z -u -w 2 1.1.1.1 53 >/dev/null 2>&1 || true
-  if [[ -n "$(probe_dns_records "1.1.1.1")" ]]; then
-    fail "Direct external DNS query bypassed allowlist firewall!"
+  if ! command -v nc >/dev/null 2>&1; then
+    fail "Required network probe binary 'nc' not found in PATH"
   else
-    pass "Direct external DNS blocked in allowlist mode"
+    nc -z -u -w 2 1.1.1.1 53 >/dev/null 2>&1 || true
   fi
 
-  LOOPBACK_DNS_LEAK=""
-  for lo_ns in 127.0.0.53 127.0.0.1; do
-    if [[ -n "$(probe_dns_records "${lo_ns}")" ]]; then
-      LOOPBACK_DNS_LEAK="${lo_ns}"
-      break
-    fi
-  done
-  if [[ -n "${LOOPBACK_DNS_LEAK}" ]]; then
-    fail "Loopback DNS query via ${LOOPBACK_DNS_LEAK}:53 bypassed allowlist firewall!"
+  if ! command -v dig >/dev/null 2>&1; then
+    fail "Required DNS probe binary 'dig' not found in PATH"
   else
-    pass "Loopback DNS blocked in allowlist mode (127.0.0.53, 127.0.0.1)"
+    if [[ -n "$(probe_dns_records "1.1.1.1")" ]]; then
+      fail "Direct external DNS query bypassed allowlist firewall!"
+    else
+      pass "Direct external DNS blocked in allowlist mode"
+    fi
+
+    LOOPBACK_DNS_LEAK=""
+    for lo_ns in 127.0.0.53 127.0.0.1; do
+      if [[ -n "$(probe_dns_records "${lo_ns}")" ]]; then
+        LOOPBACK_DNS_LEAK="${lo_ns}"
+        break
+      fi
+    done
+    if [[ -n "${LOOPBACK_DNS_LEAK}" ]]; then
+      fail "Loopback DNS query via ${LOOPBACK_DNS_LEAK}:53 bypassed allowlist firewall!"
+    else
+      pass "Loopback DNS blocked in allowlist mode (127.0.0.53, 127.0.0.1)"
+    fi
   fi
 
   BLOCK_CODE="$(curl --proxy "http://127.0.0.1:${EGRESS_PROXY_PORT}" -s -o /dev/null -w '%{http_connect}' --max-time 6 https://blocked-verify.example.invalid 2>/dev/null || true)"

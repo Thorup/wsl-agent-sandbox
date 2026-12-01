@@ -716,9 +716,12 @@ function Invoke-Verify {
             $winLoopListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
             $winLoopListener.Start()
             $winLoopPort = $winLoopListener.LocalEndpoint.Port
-            $loopOut = (& wsl.exe -d $distro -u $agent -- bash -c "if nc -z -w 2 127.0.0.1 $winLoopPort >/dev/null 2>&1; then echo REACHABLE; else echo BLOCKED; fi" | Out-String).Trim()
+            $loopOut = (& wsl.exe -d $distro -u $agent -- bash -c "if ! command -v nc >/dev/null 2>&1; then echo MISSING_NC; elif nc -z -w 2 127.0.0.1 $winLoopPort >/dev/null 2>&1; then echo REACHABLE; else echo BLOCKED; fi" | Out-String).Trim()
             if ($loopOut -eq 'BLOCKED') {
                 Write-Host "  [PASS] Outbound connection from WSL agent to Windows 127.0.0.1:$winLoopPort blocked (even in mirrored mode)"
+            } elseif ($loopOut -eq 'MISSING_NC') {
+                Write-Host "  [FAIL] Required network probe binary 'nc' not found in WSL PATH!"
+                $overallFailed = $true
             } else {
                 Write-Host "  [FAIL] WSL agent reached Windows 127.0.0.1:$winLoopPort!"
                 $overallFailed = $true
