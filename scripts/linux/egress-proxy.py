@@ -486,15 +486,12 @@ class EgressProxyHandler(http.server.BaseHTTPRequestHandler):
             req_target = f"{req_target}?{parsed.query}"
 
         fwd_headers = {}
-        has_host = False
         for k, v in self.headers.items():
-            if k.lower() in HOP_BY_HOP_HEADERS:
+            kl = k.lower()
+            if kl in HOP_BY_HOP_HEADERS or kl == "host":
                 continue
-            if k.lower() == "host":
-                has_host = True
             fwd_headers[k] = v
-        if not has_host:
-            fwd_headers["Host"] = parsed.netloc
+        fwd_headers["Host"] = parsed.netloc
         fwd_headers["Connection"] = "close"
 
         resp = None
@@ -554,8 +551,10 @@ class EgressProxyHandler(http.server.BaseHTTPRequestHandler):
     do_GET = _handle_http
     do_POST = _handle_http
     do_PUT = _handle_http
+    do_PATCH = _handle_http
     do_DELETE = _handle_http
     do_HEAD = _handle_http
+    do_OPTIONS = _handle_http
 
     @staticmethod
     def _tunnel(a, b, idle_timeout=TUNNEL_IDLE_TIMEOUT):

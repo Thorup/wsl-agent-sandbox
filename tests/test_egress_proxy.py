@@ -356,6 +356,111 @@ class EgressProxyTests(unittest.TestCase):
             egress_proxy.verify_caller_uid = orig_verify
             os.unlink(cfg_path)
 
+    def test_host_header_overwritten_and_patch_options_supported(self):
+        received = []
+
+        class InspectHandler(http.server.BaseHTTPRequestHandler):
+            def _record(self, status=200, body=b"OK"):
+                cl = int(self.headers.get("Content-Length", "0") or "0")
+                req_body = self.rfile.read(cl) if cl > 0 else b""
+                received.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "host": self.headers.get("Host"),
+                    "body": req_body,
+                })
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                self._record()
+
+            def do_PATCH(self):
+                self._record(body=b"PATCHED")
+
+            def do_OPTIONS(self):
+                self._record(status=204, body=b"")
+
+            def log_message(self, *args):
+                pass
+
+        up_srv = http.server.HTTPServer(("127.0.0.1", 0), InspectHandler)
+        up_port = up_srv.server_address[1]
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+            json.dump(
+                {
+                    "egressMode": "allowlist",
+                    "allowedDomains": ["localhost"],
+                    "blockHostAndLan": False,
+                    "allowedPorts": [443],
+                    "allowedHttpPorts": [up_port],
+                },
+                f,
+            )
+            cfg_path = f.name
+
+        orig_file = egress_proxy.ALLOWLIST_FILE
+        orig_load = egress_proxy.load_config
+        egress_proxy.ALLOWLIST_FILE = cfg_path
+        egress_proxy.load_config = lambda p=cfg_path: orig_load(p)
+        proxy_srv = egress_proxy.ThreadingHTTPServer(("127.0.0.1", 0), egress_proxy.EgressProxyHandler)
+        proxy_port = proxy_srv.server_address[1]
+        threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+        def raw_http(req_bytes):
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as s:
+                s.sendall(req_bytes)
+                chunks = []
+                while True:
+                    d = s.recv(4096)
+                    if not d:
+                        break
+                    chunks.append(d)
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
+        try:
+            # 1. Spoofed Host header is overwritten with parsed.netloc (localhost:<up_port>)
+            r_get = raw_http(
+                f"GET http://localhost:{up_port}/secret HTTP/1.1\r\n"
+                f"Host: evil.invalid\r\n\r\n".encode()
+            )
+            self.assertIn("200", r_get.splitlines()[0])
+            self.assertEqual(received[-1]["host"], f"localhost:{up_port}")
+
+            # 2. PATCH with body succeeds
+            r_patch = raw_http(
+                f"PATCH http://localhost:{up_port}/item HTTP/1.1\r\n"
+                f"Host: evil.invalid\r\n"
+                f"Content-Length: 9\r\n\r\n"
+                f'{{"a":123}}'.encode()
+            )
+            self.assertIn("200", r_patch.splitlines()[0])
+            self.assertIn("PATCHED", r_patch)
+            self.assertEqual(received[-1]["method"], "PATCH")
+            self.assertEqual(received[-1]["body"], b'{"a":123}')
+            self.assertEqual(received[-1]["host"], f"localhost:{up_port}")
+
+            # 3. OPTIONS succeeds
+            r_opt = raw_http(
+                f"OPTIONS http://localhost:{up_port}/item HTTP/1.1\r\n"
+                f"Host: localhost:{up_port}\r\n\r\n".encode()
+            )
+            self.assertIn("204", r_opt.splitlines()[0])
+            self.assertEqual(received[-1]["method"], "OPTIONS")
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
+            egress_proxy.ALLOWLIST_FILE = orig_file
+            egress_proxy.load_config = orig_load
+            os.unlink(cfg_path)
+
 
 if __name__ == "__main__":
     unittest.main()
