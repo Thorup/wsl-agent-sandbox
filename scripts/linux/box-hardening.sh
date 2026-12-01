@@ -168,11 +168,37 @@ def deterministic_proxy_ports(uid):
         egress = 29100 + ((uid * 31) % 450) * 2
     return egress, egress + 1
 
+def verify_agent_identity(name, uid, gid, lookup_fn=None):
+    """Fail closed if provisioned Linux user name/UID/GID diverges from policy.json."""
+    if lookup_fn is None:
+        import pwd
+
+        lookup_fn = pwd.getpwnam
+    try:
+        pw = lookup_fn(name)
+    except KeyError:
+        print(
+            f"[box-hardening] ERROR: provisioned user '{name}' does not exist in distro; "
+            "run '.\\box.ps1 reset -Full' after changing agentUser.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if pw.pw_uid != uid or pw.pw_gid != gid:
+        print(
+            f"[box-hardening] ERROR: policy agentUser ({name} uid={uid} gid={gid}) does not match "
+            f"provisioned Linux user (uid={pw.pw_uid} gid={pw.pw_gid}). "
+            "Run '.\\box.ps1 reset -Full' to reprovision with the new agentUser.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 distro = policy["distroName"]
 agent_name = policy["agentUser"]["name"]
 agent_uid = int(policy["agentUser"]["uid"])
 agent_gid = int(policy["agentUser"]["gid"])
 agent_home = f"/home/{agent_name}"
+if not dry_run_nft:
+    verify_agent_identity(agent_name, agent_uid, agent_gid)
 
 def run(cmd, check=True, pass_fds=()):
     return subprocess.run(cmd, check=check, text=True, capture_output=True, pass_fds=pass_fds)

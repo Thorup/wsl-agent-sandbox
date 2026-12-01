@@ -118,7 +118,7 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
 
             policy = {
                 "distroName": "Ubuntu-Test",
-                "agentUser": {"name": "agent", "uid": 26040, "gid": 26040},
+                "agentUser": {"name": "nonexistent-dry-run-user", "uid": 26040, "gid": 26040},
                 "network": {
                     "egressMode": "allowlist",
                     "blockHostAndLan": block_host_and_lan,
@@ -412,6 +412,7 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
     def _run_main_with_stubs(
         self,
         fail_install_tools: bool = False,
+        fail_initial_hardening: bool = False,
         policy: dict | None = None,
         dpkg_fail_on_empty: bool = False,
         host_ips_text: str = "",
@@ -435,16 +436,25 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
             with open(host_ips_path, "w", encoding="utf-8") as f:
                 f.write(host_ips_text)
 
+            install_marker = os.path.join(tmpdir, "install-tools-ran.txt")
             with open(hardening_stub, "w", encoding="utf-8") as f:
-                f.write(f'#!/usr/bin/env bash\necho "open=${{BOX_MAINTENANCE_EGRESS_OPEN:-0}}" >> "{hardening_log}"\n')
+                if fail_initial_hardening:
+                    f.write(
+                        "#!/usr/bin/env bash\n"
+                        f'echo "open=${{BOX_MAINTENANCE_EGRESS_OPEN:-0}}" >> "{hardening_log}"\n'
+                        'if [[ "${BOX_MAINTENANCE_EGRESS_OPEN:-0}" == "1" ]]; then exit 1; fi\n'
+                    )
+                else:
+                    f.write(f'#!/usr/bin/env bash\necho "open=${{BOX_MAINTENANCE_EGRESS_OPEN:-0}}" >> "{hardening_log}"\n')
             os.chmod(hardening_stub, 0o755)
 
             with open(install_tools_stub, "w", encoding="utf-8") as f:
                 if fail_install_tools:
-                    f.write("#!/usr/bin/env bash\nexit 42\n")
+                    f.write(f'#!/usr/bin/env bash\ntouch "{install_marker}"\nexit 42\n')
                 else:
-                    f.write("#!/usr/bin/env bash\nexit 0\n")
+                    f.write(f'#!/usr/bin/env bash\ntouch "{install_marker}"\nexit 0\n')
             os.chmod(install_tools_stub, 0o755)
+            self._last_install_tools_ran = False
 
             dpkg_body = 'if [[ -z "${2:-}" ]]; then exit 2; fi\nexit 0' if dpkg_fail_on_empty else "exit 0"
             for tool, body in (("id", "echo 0"), ("pidof", "exit 1"), ("ip", "exit 0"), ("dpkg", dpkg_body)):
@@ -475,6 +485,7 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
                 calls = f.read().splitlines()
             self._last_profile_text = ""
             self._last_env_text = ""
+            self._last_install_tools_ran = os.path.exists(install_marker)
             if os.path.isfile(profile_path):
                 with open(profile_path, encoding="utf-8") as f:
                     self._last_profile_text = f.read()
@@ -521,6 +532,12 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
         self.assertEqual(calls, ["open=1", "open=0"])
         self.assertIn("192.0.2.55", self._last_profile_text)
         self.assertIn("192.0.2.55", self._last_env_text)
+
+    def test_main_aborts_before_install_tools_when_hardening_fails(self):
+        res, calls = self._run_main_with_stubs(fail_initial_hardening=True)
+        self.assertEqual(res.returncode, 1, f"stderr: {res.stderr}")
+        self.assertFalse(self._last_install_tools_ran, "box-install-tools.sh must not run after hardening fails")
+        self.assertEqual(calls, ["open=1", "open=0"])
 
 
 if __name__ == "__main__":
