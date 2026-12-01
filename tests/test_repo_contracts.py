@@ -272,6 +272,46 @@ class TestRepoContracts(unittest.TestCase):
             gitattributes = f.read()
         self.assertIn("*.py text eol=lf", gitattributes, "Expected .gitattributes to enforce LF for *.py")
 
+        # Documentation parity: every non-help box.ps1 command is in docs/cli-reference.md,
+        # every install* toggle in box.schema.json is in docs/configuration.md, and README counts match.
+        with open(os.path.join(REPO_ROOT, "docs", "cli-reference.md"), encoding="utf-8") as f:
+            cli_ref = f.read()
+        non_help_commands = [cmd for cmd in commands if cmd != "help"]
+        for cmd in non_help_commands:
+            self.assertRegex(
+                cli_ref,
+                rf"`\.\\box\.ps1\s+{re.escape(cmd)}\b|`[^`]*\b{re.escape(cmd)}\b",
+                f"Command '{cmd}' in box.ps1 ValidateSet is missing from docs/cli-reference.md",
+            )
+
+        with open(os.path.join(REPO_ROOT, "box.schema.json"), encoding="utf-8") as f:
+            schema_install_keys = {
+                k for k in json.load(f)["properties"]["packages"]["properties"] if k.startswith("install")
+            }
+        with open(os.path.join(REPO_ROOT, "docs", "configuration.md"), encoding="utf-8") as f:
+            config_md = f.read()
+        for key in sorted(schema_install_keys):
+            self.assertIn(
+                f"`{key}`",
+                config_md,
+                f"Installer toggle '{key}' in box.schema.json is missing from docs/configuration.md",
+            )
+
+        with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as f:
+            readme_md = f.read()
+        for m in re.finditer(r"(\d+)\s+built-in tool toggles", readme_md):
+            self.assertEqual(
+                int(m.group(1)),
+                len(schema_install_keys),
+                f"README.md reports {m.group(1)} built-in tool toggles, expected {len(schema_install_keys)}",
+            )
+        for m in re.finditer(r"(\d+)-command reference", readme_md):
+            self.assertEqual(
+                int(m.group(1)),
+                len(non_help_commands),
+                f"README.md reports {m.group(1)}-command reference, expected {len(non_help_commands)}",
+            )
+
     def test_npm_and_pnpm_user_env_configured_for_non_root(self):
         with open(os.path.join(REPO_ROOT, "scripts/linux/apply-policy.sh"), encoding="utf-8") as f:
             apply_content = f.read()
