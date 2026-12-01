@@ -681,6 +681,7 @@ def build_context_summary(policy, seeded_state):
         "network": {
             "blockHostAndLan": bool(net.get("blockHostAndLan", True)),
             "egressMode": net.get("egressMode", "open"),
+            "allowedDomains": list(net.get("allowedDomains") or []),
             "allowedHostPorts": allowed_ports,
         },
         "docker": {
@@ -718,7 +719,7 @@ def render_context_markdown(summary):
         )
         lines.append(f"- **Active `/shared` Mounts**: {share_items}")
     else:
-        lines.append("- **Active `/shared` Mounts**: `(none — work inside /home/agent)`")
+        lines.append(f"- **Active `/shared` Mounts**: `(none — work inside {agent['home']})`")
 
     if docker["enabled"]:
         if docker["allowBindPrefixes"]:
@@ -738,9 +739,24 @@ def render_context_markdown(summary):
                 f"`{p['port']}/{p['protocol']}`" + (f" ({p['comment']})" if p.get("comment") else "")
                 for p in net["allowedHostPorts"]
             )
-            lines.append(f"- **Network**: Direct traffic to Windows host & RFC1918 LAN is blocked except allowed host ports: {port_items}.")
+            host_lan_clause = f"Direct traffic to Windows host & RFC1918 LAN is blocked except allowed host ports: {port_items}."
         else:
-            lines.append("- **Network**: Direct traffic to Windows host & RFC1918 LAN is blocked; outbound internet and local WSL `127.0.0.1` services work normally.")
+            host_lan_clause = "Direct traffic to Windows host & RFC1918 LAN is blocked; local WSL `127.0.0.1` services work normally."
+    else:
+        host_lan_clause = "Windows host & LAN blocking is disabled by policy (`blockHostAndLan=false`)."
+
+    egress_mode = net.get("egressMode", "open")
+    if egress_mode == "allowlist":
+        allowed_domains = net.get("allowedDomains") or []
+        domain_desc = ", ".join(f"`{d}`" for d in allowed_domains) if allowed_domains else "`(none)`"
+        egress_clause = (
+            f"Outbound internet is restricted (`egressMode=allowlist`) via the root HTTP/HTTPS egress proxy (`HTTP_PROXY`/`HTTPS_PROXY`); "
+            f"allowed domains/presets: {domain_desc}."
+        )
+    else:
+        egress_clause = 'Outbound internet egress is `"open"`.'
+
+    lines.append(f"- **Network**: {host_lan_clause} {egress_clause}")
 
     lines.append("")
     lines.append("## 2. Seeded Cloud, Git & CLI Credentials")

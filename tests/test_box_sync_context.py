@@ -378,6 +378,51 @@ class TestBoxSyncContext(unittest.TestCase):
         md_omitted = box_sync_context.render_context_markdown(summary_omitted)
         self.assertIn("only allowed inside `/home/agent`", md_omitted)
 
+    def test_custom_agent_home_and_network_egress_rendered(self):
+        # 1. Custom agentUser.name with empty sharedFolders interpolates /home/dev and renders allowlist with blockHostAndLan=False.
+        policy_custom = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": {"name": "dev", "uid": 26100, "gid": 26100},
+            "sharedFolders": [],
+            "network": {
+                "blockHostAndLan": False,
+                "egressMode": "allowlist",
+                "allowedDomains": ["llm-apis", "api.github.com"],
+                "allowedHostPorts": [],
+            },
+            "docker": {"enabled": True},
+        }
+        summary = box_sync_context.build_context_summary(policy_custom, {})
+        self.assertEqual(summary["agentUser"]["home"], "/home/dev")
+        self.assertEqual(summary["network"]["allowedDomains"], ["llm-apis", "api.github.com"])
+
+        md = box_sync_context.render_context_markdown(summary)
+        self.assertIn("(none — work inside /home/dev)", md)
+        self.assertNotIn("/home/agent", md)
+        self.assertIn("blockHostAndLan=false", md)
+        self.assertIn("egressMode=allowlist", md)
+        self.assertIn("`llm-apis`, `api.github.com`", md)
+
+        # 2. blockHostAndLan=True with egressMode="allowlist" and empty allowedDomains also renders Network + allowlist guidance.
+        policy_strict = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": {"name": "dev", "uid": 26100, "gid": 26100},
+            "sharedFolders": [],
+            "network": {
+                "blockHostAndLan": True,
+                "egressMode": "allowlist",
+                "allowedDomains": [],
+                "allowedHostPorts": [],
+            },
+            "docker": {"enabled": False},
+        }
+        summary_strict = box_sync_context.build_context_summary(policy_strict, {})
+        self.assertEqual(summary_strict["network"]["allowedDomains"], [])
+        md_strict = box_sync_context.render_context_markdown(summary_strict)
+        self.assertIn("Direct traffic to Windows host & RFC1918 LAN is blocked", md_strict)
+        self.assertIn("egressMode=allowlist", md_strict)
+        self.assertIn("`(none)`", md_strict)
+
 
 if __name__ == "__main__":
     unittest.main()
