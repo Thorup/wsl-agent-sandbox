@@ -592,7 +592,11 @@ def build_context_summary(policy, seeded_state):
             })
 
     docker_cfg = policy.get("docker") or {}
-    bind_prefixes = list(docker_cfg.get("allowBindPrefixes") or [f"/home/{agent_name}"])
+    raw_bind_prefixes = docker_cfg.get("allowBindPrefixes")
+    if raw_bind_prefixes is None:
+        bind_prefixes = [f"/home/{agent_name}"]
+    else:
+        bind_prefixes = list(raw_bind_prefixes)
     for sf in shared_folders:
         if sf["allowDockerBind"] and sf["mountPath"] not in bind_prefixes:
             bind_prefixes.append(sf["mountPath"])
@@ -717,9 +721,13 @@ def render_context_markdown(summary):
         lines.append("- **Active `/shared` Mounts**: `(none — work inside /home/agent)`")
 
     if docker["enabled"]:
-        prefixes = ", ".join(f"`{p}`" for p in docker["allowBindPrefixes"])
+        if docker["allowBindPrefixes"]:
+            prefixes = ", ".join(f"`{p}`" for p in docker["allowBindPrefixes"])
+            bind_clause = f"Bind mounts (`-v` / `--mount`) are **only allowed inside {prefixes}**."
+        else:
+            bind_clause = "Bind mounts (`-v` / `--mount`) are **denied by policy** (`allowBindPrefixes` is empty)."
         lines.append(
-            f"- **Docker (`docker-policy-proxy`)**: Enabled via `/var/run/docker.sock`. Bind mounts (`-v` / `--mount`) are **only allowed inside {prefixes}**. `--privileged`, `--network=host`, `--pid=host`, `--ipc=host`, `cap-add`, and non-loopback port bindings (`-p 0.0.0.0:...`) are blocked (use `-p 127.0.0.1:<host>:<container>` or `-p <host>:<container>`)."
+            f"- **Docker (`docker-policy-proxy`)**: Enabled via `/var/run/docker.sock`. {bind_clause} `--privileged`, `--network=host`, `--pid=host`, `--ipc=host`, `cap-add`, and non-loopback port bindings (`-p 0.0.0.0:...`) are blocked (use `-p 127.0.0.1:<host>:<container>` or `-p <host>:<container>`)."
         )
     else:
         lines.append("- **Docker**: Disabled by policy (`docker.enabled=false`).")

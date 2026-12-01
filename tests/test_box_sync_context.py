@@ -344,6 +344,40 @@ class TestBoxSyncContext(unittest.TestCase):
         self.assertNotIn("github.com:", hosts_txt)
         self.assertIn("ghes.example.internal:", hosts_txt)
 
+    def test_empty_allow_bind_prefixes_preserved_and_rendered_as_denied(self):
+        policy_empty = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": {"name": "agent", "uid": 26040, "gid": 26040},
+            "sharedFolders": [],
+            "network": {"blockHostAndLan": True, "egressMode": "open", "allowedHostPorts": []},
+            "docker": {"enabled": True, "allowBindPrefixes": []},
+        }
+        summary = box_sync_context.build_context_summary(policy_empty, {})
+        self.assertEqual(summary["docker"]["allowBindPrefixes"], [])
+        md = box_sync_context.render_context_markdown(summary)
+        self.assertIn("denied by policy", md)
+        self.assertNotIn("only allowed inside", md)
+        self.assertNotIn("inside **.**", md)
+
+        # Explicit [] still allows sharedFolders with allowDockerBind=True without adding /home/<agent>.
+        policy_shared_only = dict(policy_empty)
+        policy_shared_only["sharedFolders"] = [
+            {"name": "docs", "windowsPath": "C:\\docs", "mode": "ro", "allowDockerBind": True}
+        ]
+        summary_shared = box_sync_context.build_context_summary(policy_shared_only, {})
+        self.assertEqual(summary_shared["docker"]["allowBindPrefixes"], ["/shared/docs"])
+        md_shared = box_sync_context.render_context_markdown(summary_shared)
+        self.assertIn("only allowed inside `/shared/docs`", md_shared)
+        self.assertNotIn("/home/agent`", md_shared)
+
+        # Omitted allowBindPrefixes continues to default to /home/<agent>.
+        policy_omitted = dict(policy_empty)
+        policy_omitted["docker"] = {"enabled": True}
+        summary_omitted = box_sync_context.build_context_summary(policy_omitted, {})
+        self.assertEqual(summary_omitted["docker"]["allowBindPrefixes"], ["/home/agent"])
+        md_omitted = box_sync_context.render_context_markdown(summary_omitted)
+        self.assertIn("only allowed inside `/home/agent`", md_omitted)
+
 
 if __name__ == "__main__":
     unittest.main()
