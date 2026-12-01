@@ -73,8 +73,8 @@ Register a visually distinct Windows Terminal profile (with automatic timestampe
 
 Every containment boundary (non-root UID `26040`, no `sudo`, no `/mnt/c`, no Windows interop, no WSLg/clipboard, per-UID `nftables`, and `docker-policy-proxy`) is enforced at the **Linux OS / kernel / systemd level**, so the sandbox works identically for any CLI or IDE agent:
 
-- **Gemini CLI** (`gemini` — pre-installed by default; `installGeminiCli`)
-- **Claude Code** (`claude` — pre-installed by default; `installClaudeCode`)
+- **Gemini CLI** (`gemini` — opt-in via `box.local.json`: `"installNodeLts": true`, `"installGeminiCli": true`)
+- **Claude Code** (`claude` — opt-in via `box.local.json`: `"installNodeLts": true`, `"installClaudeCode": true`)
 - **OpenAI Codex CLI** (`codex` — toggle `installCodexCli: true`)
 - **OpenCode** (`opencode` — toggle `installOpenCode: true`)
 - **Aider** (`aider` — toggle `installAider: true`)

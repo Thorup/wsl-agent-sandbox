@@ -99,6 +99,34 @@ class TestRepoContracts(unittest.TestCase):
                 f"Expected {key} upgrade marker {marker!r} in scripts/linux/upgrade-tools.sh",
             )
 
+        # Script fallback defaults must match box.json defaults (no stale True fallbacks)
+        for key, default_val in re.findall(r'\bflag\s+(install[A-Za-z0-9_]+)\s+(True|False)\b', install_sh):
+            expected_py = "True" if box_cfg["packages"].get(key) else "False"
+            self.assertEqual(
+                default_val,
+                expected_py,
+                f"install-tools.sh fallback for {key} ({default_val}) diverges from box.json ({expected_py})",
+            )
+        for key, default_val in re.findall(r'pkgs\.get\("(install[A-Za-z0-9_]+)",\s*(True|False)\)', hardening_sh):
+            expected_py = "True" if box_cfg["packages"].get(key) else "False"
+            self.assertEqual(
+                default_val,
+                expected_py,
+                f"box-hardening.sh fallback for {key} ({default_val}) diverges from box.json ({expected_py})",
+            )
+
+        # Docs must not claim opt-in tools are pre-installed by default
+        with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as f:
+            readme_md = f.read()
+        with open(os.path.join(REPO_ROOT, "docs", "getting-started.md"), encoding="utf-8") as f:
+            getting_started_md = f.read()
+        if not box_cfg["packages"].get("installGeminiCli", False):
+            self.assertNotRegex(getting_started_md, r"Gemini CLI.*pre-installed by default")
+        if not box_cfg["packages"].get("installClaudeCode", False):
+            self.assertNotRegex(getting_started_md, r"Claude Code.*pre-installed by default")
+        if not any(bool(v) for k, v in box_cfg["packages"].items() if k.startswith("install")):
+            self.assertNotRegex(readme_md, r"(?i)ready out of the box")
+
     def test_box_example_validates_against_schema_and_safe_binds(self):
         if jsonschema is None:
             if os.environ.get("WSL_BOX_ALLOW_NO_JSONSCHEMA") == "1":

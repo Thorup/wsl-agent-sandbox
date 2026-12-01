@@ -29,6 +29,6 @@
 
 ## Verification & Audit Logging
 
-- **Red-Team Isolation Audit:** Run `.\box.ps1 verify` at any time to test privilege isolation, `/mnt/c` & `drvfs` denial, WSLg unmount, Windows host/LAN blocking, Docker escape blocking (including active container egress isolation when `forceInternalNetwork: true`), and pre-installed tools.
+- **Red-Team Isolation Audit:** Run `.\box.ps1 verify` at any time to test privilege isolation, `/mnt/c` & `drvfs` denial, WSLg unmount, Windows host/LAN blocking, Docker escape blocking (including active container egress isolation when `forceInternalNetwork: true`), and configured tools.
 - **Preflight Diagnostics:** Run `.\box.ps1 doctor` to check WSL2, `.wslconfig`, Docker Desktop, systemd health, VHDX size, image cache, and Docker security advisories.
 - **Security Event Logs:** Run `.\box.ps1 audit` (or `.\box.ps1 logs -Source docker|network|hardening -Since "1 hour ago"`) to inspect root-owned `nftables` drops, `docker-policy-proxy` denials, and `box-hardening` reloads.
