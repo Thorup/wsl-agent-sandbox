@@ -253,7 +253,7 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
     def _run_verify_script(
         self,
         verify_policy: dict,
-        nc_script: str,
+        nc_script: str | None,
         dig_script: str | None,
         curl_script: str,
         os_release_text: str = 'ID=ubuntu\nVERSION_CODENAME=noble\n',
@@ -301,12 +301,13 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
                 os.path.join(mock_bin, "ip"),
                 "#!/usr/bin/env bash\necho 'default via 172.24.160.1 dev eth0 proto kernel'\n",
             )
-            self._write_exec(
-                os.path.join(mock_bin, "nc"),
-                "#!/usr/bin/env bash\n"
-                f'echo "$*" >> "{self._posix_expr(nc_log)}"\n'
-                f"{nc_script}",
-            )
+            if nc_script is not None:
+                self._write_exec(
+                    os.path.join(mock_bin, "nc"),
+                    "#!/usr/bin/env bash\n"
+                    f'echo "$*" >> "{self._posix_expr(nc_log)}"\n'
+                    f"{nc_script}",
+                )
             if dig_script is not None:
                 self._write_exec(
                     os.path.join(mock_bin, "dig"),
@@ -528,6 +529,33 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             curl_calls,
         )
         self.assertIn("[PASS] Allowlisted egress works via proxy (http://archive.ubuntu.com/ubuntu/dists/", proc.stdout)
+
+    def test_missing_nc_or_dig_fails_closed(self):
+        policy = {
+            "egressMode": "allowlist",
+            "blockHostAndLan": True,
+            "dockerEnabled": False,
+            "allowedDomains": [],
+            "egressProxyPort": 3128,
+            "credentialProxyPort": 3129,
+            "expectedTools": ["python3"],
+        }
+        curl_script = (
+            'if [[ "$*" == *"--noproxy"* ]]; then exit 22; fi\n'
+            'printf "403"; exit 0\n'
+        )
+
+        # 1. Missing nc must fail instead of false-passing exit 127
+        proc_no_nc, _, _, _ = self._run_verify_script(policy, nc_script=None, dig_script="exit 1\n", curl_script=curl_script)
+        self.assertEqual(proc_no_nc.returncode, 1, proc_no_nc.stdout)
+        self.assertIn("[FAIL] Required network probe binary 'nc' not found in PATH", proc_no_nc.stdout)
+        self.assertNotIn("[PASS] Outbound connection from agent to Windows host", proc_no_nc.stdout)
+
+        # 2. Missing dig in allowlist mode must fail instead of false-passing DNS checks
+        proc_no_dig, _, _, _ = self._run_verify_script(policy, nc_script="exit 1\n", dig_script=None, curl_script=curl_script)
+        self.assertEqual(proc_no_dig.returncode, 1, proc_no_dig.stdout)
+        self.assertIn("[FAIL] Required DNS probe binary 'dig' not found in PATH", proc_no_dig.stdout)
+        self.assertNotIn("[PASS] Direct external DNS blocked in allowlist mode", proc_no_dig.stdout)
 
 
 if __name__ == "__main__":
