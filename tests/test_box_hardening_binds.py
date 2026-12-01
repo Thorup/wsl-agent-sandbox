@@ -166,6 +166,39 @@ class TestBoxHardeningBinds(unittest.TestCase):
             self.assertIn("does not match provisioned Linux user", err.getvalue())
             self.assertIn("reset -Full", err.getvalue())
 
+    def test_build_drvfs_mount_opts_includes_nosuid_nodev(self):
+        build_opts = self.helpers["build_drvfs_mount_opts"]
+
+        rw_opts = build_opts("rw", 26040, 26040).split(",")
+        self.assertIn("rw", rw_opts)
+        self.assertIn("nosuid", rw_opts)
+        self.assertIn("nodev", rw_opts)
+        self.assertIn("metadata", rw_opts)
+        self.assertNotIn("noexec", rw_opts)
+
+        ro_opts = build_opts("ro", 26040, 26040).split(",")
+        self.assertIn("ro", ro_opts)
+        self.assertIn("nosuid", ro_opts)
+        self.assertIn("nodev", ro_opts)
+        self.assertIn("noexec", ro_opts)
+
+        with self.assertRaises(ValueError):
+            build_opts("invalid", 26040, 26040)
+
+    def test_sync_mount_errors_persists_and_clears(self):
+        sync_errors = self.helpers["sync_mount_errors"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            err_file = os.path.join(tmpdir, "box-root", "mount-errors")
+            sync_errors(["Failed mounting C:\\bad -> /shared/bad (ro): not found"], path=err_file)
+            self.assertTrue(os.path.isfile(err_file))
+            if os.name != "nt":
+                self.assertEqual(os.stat(err_file).st_mode & 0o777, 0o600)
+            with open(err_file, encoding="utf-8") as f:
+                self.assertIn("Failed mounting", f.read())
+
+            sync_errors([], path=err_file)
+            self.assertFalse(os.path.exists(err_file))
+
 
 if __name__ == "__main__":
     unittest.main()

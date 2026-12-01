@@ -610,6 +610,10 @@ if [ -n "$SHARES" ]; then
 else
   echo "  (none - deny-all)"
 fi
+if [ -s /run/box-root/mount-errors ]; then
+  echo "  [ERROR] sharedFolders mount failures recorded:"
+  sed 's/^/    /' /run/box-root/mount-errors
+fi
 echo ""
 echo "Seeded CLI secrets:"
 if [ -x /usr/local/sbin/box-seed-secrets.sh ]; then
@@ -921,6 +925,18 @@ function Invoke-Doctor {
             Write-Host "  [PASS] ssh-agent-proxy.service is active"
         } elseif ($sshState -ne 'NOT_CONFIGURED') {
             Write-Host "  [FAIL] ssh-agent-proxy.service is $sshState (run '.\box.ps1 seed-secrets')"
+            $hasFail = $true
+        }
+        $mountErrs = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -s /run/box-root/mount-errors ]; then cat /run/box-root/mount-errors; fi' | Out-String).Trim()
+        if ([string]::IsNullOrEmpty($mountErrs)) {
+            Write-Host "  [PASS] sharedFolders mounts have no recorded errors"
+        } else {
+            Write-Host "  [FAIL] sharedFolders mount errors detected in /run/box-root/mount-errors:"
+            foreach ($line in ($mountErrs -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($line)) {
+                    Write-Host "         $line"
+                }
+            }
             $hasFail = $true
         }
     } else {

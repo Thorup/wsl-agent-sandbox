@@ -404,6 +404,16 @@ class TestRepoContracts(unittest.TestCase):
             "Invoke-Verify must not write host_ips.txt directly via Copy-TextToWsl",
         )
 
+        # Invoke-Status and Invoke-Doctor must surface /run/box-root/mount-errors
+        for fn_name in ("Invoke-Status", "Invoke-Doctor"):
+            fn_match = re.search(rf"function {fn_name}\s*\{{(.*?)\n\}}", box_ps1, re.DOTALL)
+            self.assertIsNotNone(fn_match, f"Could not locate {fn_name} in box.ps1")
+            self.assertIn(
+                "/run/box-root/mount-errors",
+                fn_match.group(1),
+                f"{fn_name} must surface /run/box-root/mount-errors",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
