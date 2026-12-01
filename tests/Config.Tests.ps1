@@ -1224,6 +1224,111 @@ function Write-Host { param([Parameter(ValueFromRemainingArguments)]`$Rest) [str
     }
 }
 
+# Invoke-Snapshot seeded secrets warning & -Golden guard tests
+$goldenFnAst = $boxAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-GoldenSnapshotPath'
+}, $false)
+$snapshotFnAst = $boxAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Snapshot'
+}, $false)
+Assert-True "Found Get-GoldenSnapshotPath and Invoke-Snapshot ASTs in box.ps1" ($null -ne $goldenFnAst -and $null -ne $snapshotFnAst)
+
+$tmpSnapRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-snap-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpSnapRoot -Force | Out-Null
+try {
+    $snapCfg = [PSCustomObject]@{
+        distroName = 'test-snap-distro'
+        agentUser  = [PSCustomObject]@{ name = 'agent' }
+        image      = [PSCustomObject]@{ cacheDir = $tmpSnapRoot }
+    }
+    $runSnapHarness = {
+        param([string[]]$SecretProbeLines, [bool]$GoldenFlag, [bool]$ForceFlag, [bool]$InteractiveFlag, [string]$PromptReply)
+        $script:snapExported = $false
+        $script:snapProbeScript = ''
+        $probeArrayExpr = if ($SecretProbeLines.Count -gt 0) {
+            "@(" + (($SecretProbeLines | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ', ') + ")"
+        } else {
+            "@()"
+        }
+        $harness = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$StateRoot = '$($tmpSnapRoot -replace "'", "''")'
+function Expand-BoxPath { param([string]`$RawPath, [string]`$BaseDir) return `$RawPath }
+function Test-WslDistroExists { param([string]`$DistroName) return `$true }
+function Test-BoxInteractiveInput { return `$$InteractiveFlag }
+function Read-Host { param([string]`$Prompt) return '$($PromptReply -replace "'", "''")' }
+function Invoke-WslRootBash {
+    param([string]`$DistroName, [string]`$Script, [switch]`$PassThru)
+    `$script:snapProbeScript = `$Script
+    return $probeArrayExpr
+}
+function wsl.exe {
+    if (`$args.Count -ge 3 -and `$args[0] -eq '--export') {
+        `$script:snapExported = `$true
+        [System.IO.File]::WriteAllText(`$args[2], 'tar', (New-Object System.Text.UTF8Encoding(`$false)))
+    }
+    `$global:LASTEXITCODE = 0
+}
+$($goldenFnAst.Extent.Text)
+$($snapshotFnAst.Extent.Text)
+Invoke-Snapshot -Config `$args[0] -Golden:`$$GoldenFlag -Force:`$$ForceFlag
+"@
+        $warnings = New-Object System.Collections.Generic.List[string]
+        foreach ($rec in (& ([scriptblock]::Create($harness)) $snapCfg 3>&1)) {
+            if ($rec -is [System.Management.Automation.WarningRecord]) {
+                $warnings.Add($rec.Message)
+            }
+        }
+        return [pscustomobject]@{
+            Warnings   = @($warnings)
+            Exported   = $script:snapExported
+            ProbeText  = $script:snapProbeScript
+        }
+    }
+
+    # 1. Clean distro exports -Golden non-interactively with zero warnings
+    $cleanRes = & $runSnapHarness @() $true $false $false ''
+    Assert-True "Clean distro exports -Golden with zero warnings" ($cleanRes.Exported -and $cleanRes.Warnings.Count -eq 0)
+    foreach ($expectedProbePath in @(
+        '/etc/wsl-agent-sandbox/credential-proxy.json',
+        '/etc/wsl-agent-sandbox/ssh-agent-keys.json',
+        '/etc/wsl-agent-sandbox/seeded-services.json',
+        '/home/$agentName/.config/wsl-agent-sandbox/seeded-services.json',
+        '/home/$agentName/.config/wsl-agent-sandbox/secrets.env'
+    )) {
+        $needle = $expectedProbePath -replace '\$agentName', 'agent'
+        Assert-True "Snapshot probe checks $needle" ($cleanRes.ProbeText.Contains($needle))
+    }
+
+    # 2. Non-golden snapshot with seeded secrets warns and exports
+    $nonGoldenRes = & $runSnapHarness @('/etc/wsl-agent-sandbox/credential-proxy.json') $false $false $false ''
+    Assert-True "Non-golden snapshot warns about seeded secrets and recommends clear-secrets" (
+        $nonGoldenRes.Exported -and
+        $nonGoldenRes.Warnings.Count -eq 1 -and
+        $nonGoldenRes.Warnings[0] -match 'clear-secrets'
+    )
+
+    # 3. Golden snapshot with seeded secrets in non-interactive mode fails without -Force
+    Assert-Throws "Golden snapshot with seeded secrets refuses non-interactive export without -Force" {
+        [void](& $runSnapHarness @('/home/agent/.config/wsl-agent-sandbox/secrets.env') $true $false $false '' 3>$null)
+    } 'clear-secrets.*-Force'
+
+    # 4. Golden snapshot with seeded secrets in interactive mode aborts when reply != YES
+    $abortRes = & $runSnapHarness @('/etc/wsl-agent-sandbox/ssh-agent-keys.json') $true $false $true 'no'
+    Assert-True "Golden snapshot aborts without exporting when interactive confirmation is declined" (-not $abortRes.Exported -and $abortRes.Warnings.Count -eq 1)
+
+    # 5. Golden snapshot with -Force warns and exports
+    $forcedRes = & $runSnapHarness @('/etc/wsl-agent-sandbox/seeded-services.json') $true $true $false ''
+    Assert-True "Golden snapshot with -Force warns and exports" ($forcedRes.Exported -and $forcedRes.Warnings.Count -eq 1)
+} finally {
+    if (Test-Path -LiteralPath $tmpSnapRoot) {
+        Remove-Item -LiteralPath $tmpSnapRoot -Recurse -Force
+    }
+}
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
