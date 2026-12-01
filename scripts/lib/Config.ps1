@@ -217,23 +217,25 @@ function Resolve-BoxProfileConfig {
     } else {
         Join-Path $RepoRoot 'box.json'
     }
-    $baseCfg = Read-BoxConfig -ConfigPath $basePath -LocalOverrideSearchDir $LocalOverrideSearchDir
     $cfg = Read-BoxConfig -ConfigPath $basePath -LocalOverrideSearchDir $LocalOverrideSearchDir
 
     if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
         if ($ProfileName -cnotmatch '^[a-z0-9][a-z0-9_-]{0,24}$') {
             throw "Invalid profile name '$ProfileName'. Use lowercase alphanumeric, '-', or '_'."
         }
+        $baseDistro = [string]$cfg.distroName
+        $baseInstallDir = [string]$cfg.installDir
+        $baseUid = [int]$cfg.agentUser.uid
         $profilePath = Get-ProfileOverridePath -RepoRoot $RepoRoot -ProfileName $ProfileName
         $profObj = $null
         if ($profilePath) {
             try {
                 $profObj = (Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8) | ConvertFrom-Json
             } catch {
-                throw "Invalid profile '$ProfileName' ($profilePath): $($_.Exception.Message)"
+                throw "Failed to parse profile JSON '$profilePath': $($_.Exception.Message)"
             }
             if (-not (Test-IsBoxJsonObject $profObj)) {
-                throw "Invalid profile '$ProfileName' ($profilePath): expected a JSON object."
+                throw "Invalid profile '$ProfileName' ($profilePath): must contain a JSON object at top level."
             }
             $cfg = Merge-BoxConfigObject -Base $cfg -Override $profObj
         }
@@ -250,7 +252,6 @@ function Resolve-BoxProfileConfig {
         $profSetsGid = ($hasProfAgentUser -and (Read-BoxObjectProperty -Object $profAgentUser -Name 'gid' -Value ([ref]$profGidVal)) -and $null -ne $profGidVal)
 
         if (-not $profSetsDistro) {
-            $baseDistro = [string]$baseCfg.distroName
             $maxBaseLen = [Math]::Max(1, 63 - 1 - $ProfileName.Length)
             if ($baseDistro.Length -gt $maxBaseLen) {
                 $baseDistro = $baseDistro.Substring(0, $maxBaseLen)
@@ -258,10 +259,10 @@ function Resolve-BoxProfileConfig {
             $cfg.distroName = "$baseDistro-$ProfileName"
         }
         if (-not $profSetsInstallDir) {
-            $cfg.installDir = Get-DerivedProfileInstallDir -BaseInstallDir $baseCfg.installDir -DistroName $cfg.distroName
+            $cfg.installDir = Get-DerivedProfileInstallDir -BaseInstallDir $baseInstallDir -DistroName $cfg.distroName
         }
 
-        $uidMap = Get-ResolvedProfileUidMap -RepoRoot $RepoRoot -BaseUid ([int]$baseCfg.agentUser.uid) -IncludeProfile $ProfileName
+        $uidMap = Get-ResolvedProfileUidMap -RepoRoot $RepoRoot -BaseUid $baseUid -IncludeProfile $ProfileName
         if (-not $profSetsUid) {
             $cfg.agentUser.uid = [int]$uidMap[$ProfileName]
         }
@@ -650,8 +651,8 @@ function Assert-BoxConfigValid {
         '/var/backups', '/var/mail', '/var/opt',
         '/run', '/mnt', '/shared'
     )
-    if ($null -ne $Config.docker.allowBindPrefixes) {
-        foreach ($bp in @($Config.docker.allowBindPrefixes)) {
+    if ($null -ne $allowBindPrefixesVal) {
+        foreach ($bp in @($allowBindPrefixesVal)) {
             if ($null -eq $bp -or $bp -isnot [string]) {
                 throw "Unsafe docker.allowBindPrefixes entry '$bp'."
             }
