@@ -887,6 +887,196 @@ def render_explain_topic_md(topic, entry, live_state):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def evaluate_posture(summary):
+    findings = []
+    net = (summary or {}).get("network") or {}
+    docker = (summary or {}).get("docker") or {}
+    shares = (summary or {}).get("sharedFolders") or []
+    res = (summary or {}).get("resources") or {}
+    svcs = (summary or {}).get("seededServices") or {}
+
+    if net and not net.get("blockHostAndLan", True):
+        findings.append({
+            "id": "network.blockHostAndLan",
+            "severity": "high",
+            "setting": "network.blockHostAndLan",
+            "currentState": "false",
+            "risk": "Agent processes can reach Windows host listening services, local LAN devices, and Tailscale/CGNAT peers.",
+            "lockdown": 'Set `"network": {"blockHostAndLan": true}` in `box.local.json` and run `.\\box.ps1 apply`.',
+        })
+    if net.get("egressMode") == "open":
+        findings.append({
+            "id": "network.egressMode",
+            "severity": "medium",
+            "setting": "network.egressMode",
+            "currentState": '"open"',
+            "risk": "Direct outbound internet access is unrestricted, allowing arbitrary external connections and data exfiltration.",
+            "lockdown": 'Switch `"network": {"egressMode": "allowlist", "allowedDomains": [...]}` in `box.local.json` and run `.\\box.ps1 apply`.',
+        })
+    open_ports = net.get("allowedHostPorts") or []
+    if open_ports:
+        port_desc = ", ".join(f"{p.get('port')}/{p.get('protocol', 'tcp')}" for p in open_ports)
+        findings.append({
+            "id": "network.allowedHostPorts",
+            "severity": "info",
+            "setting": "network.allowedHostPorts",
+            "currentState": port_desc,
+            "risk": "Exposed Windows host ports are reachable from inside the sandbox.",
+            "lockdown": "Remove any unused entries from `network.allowedHostPorts` in `box.local.json` and run `.\\box.ps1 apply`.",
+        })
+
+    rw_shares = [s["mountPath"] for s in shares if s.get("mode") == "rw"]
+    if rw_shares:
+        findings.append({
+            "id": "sharedFolders.rw",
+            "severity": "high",
+            "setting": "sharedFolders[].mode",
+            "currentState": ", ".join(rw_shares) + " (rw)",
+            "risk": "Sandbox processes can modify, overwrite, or delete files directly on the Windows host in read-write shares.",
+            "lockdown": 'Switch `mode` back to `"ro"` or remove unused shares from `sharedFolders` in `box.local.json` and run `.\\box.ps1 apply`.',
+        })
+    docker_shares = [s["mountPath"] for s in shares if s.get("allowDockerBind")]
+    if docker_shares:
+        findings.append({
+            "id": "sharedFolders.allowDockerBind",
+            "severity": "medium",
+            "setting": "sharedFolders[].allowDockerBind",
+            "currentState": ", ".join(docker_shares),
+            "risk": "Containers can bind-mount the shared Windows host directory.",
+            "lockdown": 'Set `"allowDockerBind": false` on shares no longer needed by Docker and run `.\\box.ps1 apply`.',
+        })
+
+    if docker.get("enabled", True):
+        if not docker.get("forceLoopbackPortBindings", True):
+            findings.append({
+                "id": "docker.forceLoopbackPortBindings",
+                "severity": "high",
+                "setting": "docker.forceLoopbackPortBindings",
+                "currentState": "false",
+                "risk": "Containers may bind published ports on non-loopback interfaces (0.0.0.0).",
+                "lockdown": 'Set `"docker": {"forceLoopbackPortBindings": true}` in `box.local.json` and run `.\\box.ps1 apply`.',
+            })
+        if docker.get("allowCapAdd"):
+            findings.append({
+                "id": "docker.allowCapAdd",
+                "severity": "high",
+                "setting": "docker.allowCapAdd",
+                "currentState": ", ".join(docker["allowCapAdd"]),
+                "risk": "Containers are permitted to request extra Linux kernel capabilities.",
+                "lockdown": 'Clear `"docker": {"allowCapAdd": []}` in `box.local.json` and run `.\\box.ps1 apply`.',
+            })
+        if not docker.get("forceInternalNetwork", False):
+            findings.append({
+                "id": "docker.forceInternalNetwork",
+                "severity": "medium",
+                "setting": "docker.forceInternalNetwork",
+                "currentState": "false",
+                "risk": "Containers on the default Docker Desktop bridge can reach `host.docker.internal` and Windows host ports, bypassing WSL `nftables`.",
+                "lockdown": 'Set `"docker": {"forceInternalNetwork": true}` in `box.local.json` and run `.\\box.ps1 apply`.',
+            })
+        if docker.get("allowBuildKit", True) and not docker.get("forceInternalNetwork", False) and not (docker.get("allowedRegistries") or []):
+            findings.append({
+                "id": "docker.allowBuildKit",
+                "severity": "medium",
+                "setting": "docker.allowBuildKit",
+                "currentState": "true",
+                "risk": "BuildKit gRPC/session streams bypass legacy Dockerfile/context inspection.",
+                "lockdown": 'Set `"docker": {"allowBuildKit": false}` (or enable `forceInternalNetwork`/`allowedRegistries`) in `box.local.json` and run `.\\box.ps1 apply`.',
+            })
+        if not (docker.get("allowedRegistries") or []):
+            findings.append({
+                "id": "docker.allowedRegistries",
+                "severity": "info",
+                "setting": "docker.allowedRegistries",
+                "currentState": "(unrestricted)",
+                "risk": "Containers can pull images from any reachable public registry.",
+                "lockdown": 'Restrict `"docker": {"allowedRegistries": ["docker.io", "ghcr.io"]}` in `box.local.json` and run `.\\box.ps1 apply`.',
+            })
+
+    if not res.get("memoryMax") and not res.get("cpuQuota") and res.get("tasksMax") is None:
+        findings.append({
+            "id": "resources.quotas",
+            "severity": "info",
+            "setting": "resources",
+            "currentState": "(none configured)",
+            "risk": "No systemd slice memory, CPU, or tasks cap is configured for the agent user slice.",
+            "lockdown": 'Configure `"resources": {"memoryMax": "8G", "cpuQuota": "200%", "tasksMax": 512}` in `box.local.json` and run `.\\box.ps1 apply`.',
+        })
+
+    no_ttl = sorted(name for name, meta in svcs.items() if not ((meta or {}).get("hasTtl") or (meta or {}).get("expiresAt")))
+    if no_ttl:
+        findings.append({
+            "id": "secrets.noTtl",
+            "severity": "medium",
+            "setting": "secrets TTL",
+            "currentState": ", ".join(no_ttl) + " (no TTL)",
+            "risk": "Seeded credentials without an expiration TTL remain active across restarts until manually cleared.",
+            "lockdown": 'Re-seed temporary secrets with `-Ttl <duration>` or revoke unused services via `.\\box.ps1 clear-secrets -Service <name>`.',
+        })
+
+    unbrokered = []
+    for name, meta in sorted(svcs.items()):
+        m = meta or {}
+        if name in ("github", "jira", "gemini", "claude") and m.get("proxyInject") is False:
+            unbrokered.append(f"{name} (proxyInject=false)")
+        elif name in ("git", "ssh") and m.get("mode") != "agent-proxy":
+            unbrokered.append(f"{name} (mode={m.get('mode', 'files')})")
+    if unbrokered:
+        findings.append({
+            "id": "secrets.unbrokered",
+            "severity": "info",
+            "setting": "secrets brokering",
+            "currentState": ", ".join(unbrokered),
+            "risk": "Direct credential files/tokens are readable inside the sandbox instead of being brokered by root proxies.",
+            "lockdown": 'Use `"proxyInject": true` (credential-proxy) or `"mode": "agent-proxy"` in `secrets.json` where supported.',
+        })
+
+    counts = {"high": 0, "medium": 0, "info": 0}
+    for item in findings:
+        sev = item["severity"]
+        counts[sev] = counts.get(sev, 0) + 1
+    return {
+        "hardenedBaseline": counts["high"] == 0 and counts["medium"] == 0,
+        "counts": counts,
+        "findings": findings,
+    }
+
+
+def render_posture_markdown(report):
+    lines = ["# wsl-agent-sandbox Posture & Lockdown Advisor", ""]
+    counts = report["counts"]
+    if report["hardenedBaseline"] and not report["findings"]:
+        lines.append("Baseline status: **Hardened** (no high or medium relaxations detected).")
+        return "\n".join(lines) + "\n"
+
+    status_label = "Hardened (informational notes only)" if report["hardenedBaseline"] else "Relaxed settings detected"
+    lines.append(
+        f"Baseline status: **{status_label}** — `high={counts['high']}`, `medium={counts['medium']}`, `info={counts['info']}`"
+    )
+    lines.append("")
+    for sev in ("high", "medium", "info"):
+        sev_items = [f for f in report["findings"] if f["severity"] == sev]
+        if not sev_items:
+            continue
+        lines.append(f"## {sev.upper()} Findings")
+        for f in sev_items:
+            lines.append(f"- **`{f['setting']}`** (current: `{f['currentState']}`)")
+            lines.append(f"  - **Risk**: {f['risk']}")
+            lines.append(f"  - **Lockdown**: {f['lockdown']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def handle_posture(as_json):
+    summary = load_summary()
+    report = evaluate_posture(summary)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        sys.stdout.write(render_posture_markdown(report))
+    return 0
+
+
 def handle_explain(args, as_json):
     topics = sorted(EXPLAIN_CATALOG.keys())
     if "--list" in args or not args:
@@ -928,6 +1118,9 @@ def main():
         idx = clean_args.index("--explain")
         explain_args = clean_args[idx + 1:]
         return handle_explain(explain_args, as_json)
+
+    if "--posture" in clean_args or "--audit" in clean_args:
+        return handle_posture(as_json)
 
     if as_json:
         if os.path.isfile(SUMMARY_JSON):

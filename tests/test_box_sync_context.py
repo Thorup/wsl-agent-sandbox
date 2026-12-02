@@ -700,6 +700,99 @@ class TestBoxSyncContext(unittest.TestCase):
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("Unknown --explain topic", bad_proc.stderr)
 
+    def test_box_context_posture_hardened_baseline_and_relaxed_findings(self):
+        env = dict(os.environ, HOME=self.agent_home)
+        box_ctx_bin = os.path.join(self.bin_dir, "box-context")
+
+        # 1. Hardened baseline policy + brokered TTL secrets -> hardenedBaseline=True
+        hardened_policy = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": self.policy["agentUser"],
+            "sharedFolders": [{"name": "docs", "windowsPath": "C:\\docs", "mode": "ro", "allowDockerBind": False}],
+            "network": {"blockHostAndLan": True, "egressMode": "allowlist", "allowedDomains": ["api.github.com"]},
+            "docker": {
+                "enabled": True,
+                "allowBindPrefixes": ["/home/agent"],
+                "allowBuildKit": False,
+                "forceInternalNetwork": True,
+                "forceLoopbackPortBindings": True,
+                "allowedRegistries": ["docker.io"],
+            },
+            "resources": {"memoryMax": "8G", "cpuQuota": "200%", "tasksMax": 512},
+        }
+        hardened_state = {
+            "services": {
+                "github": {
+                    "hosts": ["github.com"],
+                    "defaultProfile": "work",
+                    "profileDetails": [{"name": "work", "proxyInject": True}],
+                    "expiresAt": "2026-12-03T00:00:00Z",
+                }
+            }
+        }
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(hardened_policy, f)
+        with open(self.root_state_file, "w", encoding="utf-8") as f:
+            json.dump(hardened_state, f)
+
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+        hard_report = json.loads(
+            subprocess.run([sys.executable, box_ctx_bin, "--posture", "--json"], env=env, capture_output=True, text=True, check=True).stdout
+        )
+        self.assertTrue(hard_report["hardenedBaseline"])
+        self.assertEqual(hard_report["counts"]["high"], 0)
+        self.assertEqual(hard_report["counts"]["medium"], 0)
+
+        # 2. Relaxed policy + non-TTL unbrokered secrets -> high/medium findings with lockdown steps
+        relaxed_policy = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": self.policy["agentUser"],
+            "sharedFolders": [{"name": "repo", "windowsPath": "C:\\repo", "mode": "rw", "allowDockerBind": True}],
+            "network": {"blockHostAndLan": False, "egressMode": "open", "allowedHostPorts": [{"port": 11434, "protocol": "tcp"}]},
+            "docker": {
+                "enabled": True,
+                "forceInternalNetwork": False,
+                "allowBuildKit": True,
+                "allowCapAdd": ["NET_ADMIN"],
+            },
+        }
+        relaxed_state = {
+            "services": {
+                "claude": {"envVars": ["ANTHROPIC_API_KEY"]},
+            }
+        }
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(relaxed_policy, f)
+        with open(self.root_state_file, "w", encoding="utf-8") as f:
+            json.dump(relaxed_state, f)
+
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+        relax_report = json.loads(
+            subprocess.run([sys.executable, box_ctx_bin, "--audit", "--json"], env=env, capture_output=True, text=True, check=True).stdout
+        )
+        self.assertFalse(relax_report["hardenedBaseline"])
+        finding_ids = {item["id"] for item in relax_report["findings"]}
+        for expected_id in (
+            "network.blockHostAndLan",
+            "network.egressMode",
+            "sharedFolders.rw",
+            "sharedFolders.allowDockerBind",
+            "docker.allowCapAdd",
+            "docker.forceInternalNetwork",
+            "secrets.noTtl",
+        ):
+            self.assertIn(expected_id, finding_ids)
+
+        md_posture = subprocess.run(
+            [sys.executable, box_ctx_bin, "--posture"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("HIGH Findings", md_posture)
+        self.assertIn("Lockdown", md_posture)
+
 
 if __name__ == "__main__":
     unittest.main()
