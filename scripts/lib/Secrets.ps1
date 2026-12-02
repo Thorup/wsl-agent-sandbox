@@ -365,7 +365,14 @@ function Invoke-VaultCliProcess {
     }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $cmd.Source
+    $isBatchWrapper = $cmd.Source -match '\.(cmd|bat)$'
     $quotedArgs = foreach ($a in $Arguments) {
+        if ($a.Contains("`0") -or $a.Contains("`r") -or $a.Contains("`n")) {
+            throw "${Context}: CLI argument for '$FileName' contains invalid control characters for '$Uri'."
+        }
+        if ($isBatchWrapper -and $a -match '[&|<>^%!;]') {
+            throw "${Context}: CLI argument for '$FileName' contains disallowed cmd.exe metacharacter(s) for '$Uri'."
+        }
         if ($a.Length -eq 0 -or $a -match '[\s"]') {
             '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
         } else {
@@ -461,6 +468,9 @@ function Resolve-VaultSecretUri {
     $target = $Matches[2].Trim()
     if ([string]::IsNullOrWhiteSpace($target) -or $target.StartsWith('-')) {
         throw "${Context}: invalid vault URI target in '$Uri' (target must be non-empty and cannot start with '-')."
+    }
+    if ($scheme -in @('op', 'bw', 'azkv', 'awssm', 'gcpsm') -and ($Uri -match '[&|<>^%!;]' -or $target -match '[&|<>^%!;]')) {
+        throw "${Context}: vault URI '$Uri' contains disallowed shell metacharacter(s)."
     }
 
     switch ($scheme) {
