@@ -29,11 +29,11 @@ func loadPolicyFile(path string) (*Policy, error) {
 	return &pol, nil
 }
 
-func resolveUpstreamSocket(explicit string) string {
+func candidateUpstreamSockets(explicit string) []string {
 	if explicit != "" {
-		return explicit
+		return []string{explicit}
 	}
-	candidates := []string{
+	return []string{
 		"/run/box-root/mnt-wsl/box-binds/dd-upstream.sock",
 		"/run/box-root/mnt-wsl/docker-desktop/shared-sockets/guest-services/docker.sock",
 		"/run/box-root/mnt-wsl/docker-desktop/shared-sockets/guest-services/docker.proxy.sock",
@@ -42,6 +42,10 @@ func resolveUpstreamSocket(explicit string) string {
 		"/run/box-root/mnt-wsl/docker-desktop-data/run/docker.sock",
 		"/run/box-root/mnt-wsl/docker-desktop/docker.sock",
 	}
+}
+
+func resolveUpstreamSocket(explicit string) string {
+	candidates := candidateUpstreamSockets(explicit)
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && (st.Mode()&os.ModeSocket != 0) {
 			return c
