@@ -297,6 +297,42 @@ function Sync-DockerDesktopSocketBridge {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Test-DockerDesktopDistroIntegrated {
+    param(
+        [Parameter(Mandatory)][string]$DistroName,
+        [string[]]$SettingsPaths = @()
+    )
+    if ($SettingsPaths.Count -eq 0) {
+        if ([string]::IsNullOrWhiteSpace($env:APPDATA)) {
+            return $false
+        }
+        $SettingsPaths = @(
+            (Join-Path $env:APPDATA 'Docker\settings-store.json'),
+            (Join-Path $env:APPDATA 'Docker\settings.json')
+        )
+    }
+    foreach ($p in $SettingsPaths) {
+        if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            continue
+        }
+        try {
+            $raw = Get-Content -LiteralPath $p -Raw -Encoding UTF8 -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $obj -and $obj.PSObject.Properties['integratedWslDistros'] -and $null -ne $obj.integratedWslDistros) {
+                foreach ($entry in @($obj.integratedWslDistros)) {
+                    if ($entry -is [string] -and $entry.Equals($DistroName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        return $true
+                    }
+                }
+            }
+        } catch {
+            Write-Verbose "Ignoring unreadable/malformed Docker Desktop settings '$p': $($_.Exception.Message)"
+        }
+    }
+    return $false
+}
+
 function Get-GlobalWslConfigWarnings {
     param([string]$WslConfigPath = '')
     $warnings = @()

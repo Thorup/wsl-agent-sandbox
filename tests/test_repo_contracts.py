@@ -513,6 +513,8 @@ class TestRepoContracts(unittest.TestCase):
         doctor_body = doctor_match.group(1)
         self.assertIn("systemd-resolved.service", doctor_body, "Invoke-Doctor must check systemd-resolved.service")
         self.assertIn("100.64.0.0/10", doctor_body, "Invoke-Doctor must check 100.64.0.0/10 VPN/CGNAT overlap")
+        self.assertIn("Test-DockerDesktopDistroIntegrated", doctor_body, "Invoke-Doctor must check Docker Desktop WSL Integration")
+        self.assertIn("/proc/self/mountinfo", doctor_body, "Invoke-Doctor must check /proc/self/mountinfo for stacked mounts")
 
         # Sync-DockerDesktopSocketBridge must be idempotent and unwind stacked mounts with umount -l (#277)
         bridge_match = re.search(r"function Sync-DockerDesktopSocketBridge\s*\{(.*?)\n\}", wsl_ps1, re.DOTALL)

@@ -993,9 +993,20 @@ function Invoke-Doctor {
 
     # 4. Docker Desktop bridge & WSL proxy check
     if ($Config.docker.enabled) {
+        if (Test-DockerDesktopDistroIntegrated -DistroName $distro) {
+            Write-Host "  [FAIL] Docker Desktop WSL Integration is enabled for '$distro'! Disable it in Docker Desktop -> Settings -> Resources -> WSL Integration (docker-policy-proxy handles Docker securely without raw socket exposure)."
+            $hasFail = $true
+        }
         $pipes = @(Get-ChildItem '\\.\pipe\' -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'docker_engine' })
         if ($pipes.Count -gt 0) {
             Write-Host "  [PASS] Docker Desktop named pipe (docker_engine) is active"
+            if (Test-WslDistroExists -DistroName 'docker-desktop') {
+                $ddMountCountStr = (& $wslCmd.Source -d docker-desktop -- sh -c 'grep -c " /mnt/host/wsl/box-binds/dd-upstream.sock " /proc/self/mountinfo 2>/dev/null || echo 0' 2>$null | Out-String).Trim()
+                $ddMountCount = 0
+                if ([int]::TryParse($ddMountCountStr, [ref]$ddMountCount) -and $ddMountCount -gt 1) {
+                    Write-Host "  [WARN] Stacked bind mounts detected on dd-upstream.sock ($ddMountCount mounts); run '.\box.ps1 up' or 'wsl --shutdown' to clean up."
+                }
+            }
         } else {
             Write-Host "  [WARN] Docker Desktop is not running (docker.enabled=true). Start Docker Desktop on Windows."
         }
@@ -1005,6 +1016,15 @@ function Invoke-Doctor {
                 Write-Host "  [PASS] Docker upstream socket bridge (dd-upstream.sock) present"
             } else {
                 Write-Host "  [WARN] Docker upstream socket bridge (dd-upstream.sock) missing (run '.\box.ps1 up' or '.\box.ps1 apply')"
+            }
+            $sockTarget = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -e /var/run/docker.sock ] || [ -L /var/run/docker.sock ]; then readlink -m /var/run/docker.sock 2>/dev/null || echo UNKNOWN; else echo MISSING; fi' 2>$null | Out-String).Trim()
+            if ($sockTarget -ne 'MISSING' -and $sockTarget -ne '/run/docker-policy/docker.sock') {
+                Write-Host "  [FAIL] /var/run/docker.sock resolves to '$sockTarget' instead of '/run/docker-policy/docker.sock' (check Docker Desktop WSL Integration)."
+                $hasFail = $true
+            }
+            $dupPrefixBinds = (& $wslCmd.Source -d $distro -u root -- sh -c 'awk -v p="/run/box-root/mnt-wsl/box-binds/$1/prefixes/" "index(\$5, p) == 1 { cnt[\$5]++ } END { for (k in cnt) if (cnt[k] > 1) print k \" (\" cnt[k] \")\" }" /proc/self/mountinfo 2>/dev/null || true' _ $distro 2>$null | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($dupPrefixBinds)) {
+                Write-Host "  [WARN] Stacked bind mounts detected under /run/box-root/mnt-wsl/box-binds/$distro/prefixes/: $dupPrefixBinds (run '.\box.ps1 apply' or 'wsl --shutdown')."
             }
             $proxyState = (& $wslCmd.Source -d $distro -u root -- sh -c "systemctl is-active docker-policy-proxy.service 2>/dev/null || echo inactive" | Out-String).Trim()
             if ($proxyState -eq 'active') {

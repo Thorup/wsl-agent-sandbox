@@ -410,9 +410,21 @@ if [[ "${DOCKER_ENABLED}" == "false" ]]; then
       pass "Docker CLI cannot reach daemon when docker.enabled=false"
     fi
   fi
-elif ! command -v docker >/dev/null 2>&1; then
+else
+  DOCKER_SOCK_PATH="${BOX_DOCKER_SOCK_PATH:-/var/run/docker.sock}"
+  if [[ -e "${DOCKER_SOCK_PATH}" || -L "${DOCKER_SOCK_PATH}" ]]; then
+    DOCKER_SOCK_REAL="$(readlink -m "${DOCKER_SOCK_PATH}" 2>/dev/null || printf '%s' "${DOCKER_SOCK_PATH}")"
+    if [[ "${DOCKER_SOCK_REAL}" == "/run/docker-policy/docker.sock" ]]; then
+      pass "${DOCKER_SOCK_PATH} resolves to policy proxy (/run/docker-policy/docker.sock)"
+    else
+      fail "${DOCKER_SOCK_PATH} resolves to ${DOCKER_SOCK_REAL} instead of /run/docker-policy/docker.sock (Docker Desktop WSL Integration may be enabled!)"
+    fi
+  fi
+fi
+
+if [[ "${DOCKER_ENABLED}" != "false" ]] && ! command -v docker >/dev/null 2>&1; then
   warn "Docker CLI is not installed (packages.installDockerCli=false); skipping Docker proxy tests"
-elif docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+elif [[ "${DOCKER_ENABLED}" != "false" ]] && docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
   SRV_VER="$(docker version --format '{{.Server.Version}}')"
   pass "Docker Desktop reachable through policy proxy (Engine ${SRV_VER})"
 
