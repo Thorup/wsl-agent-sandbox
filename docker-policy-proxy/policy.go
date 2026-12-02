@@ -1741,6 +1741,22 @@ func (p *Policy) validateAndRewriteHostConfig(hc map[string]any, hasEndpoints bo
 		}
 	}
 
+	// 10. Tmpfs (map[string]string)
+	if tKey, val, ok := getKeyCI(hc, "Tmpfs"); ok && val != nil {
+		tmpfsMap, valid := val.(map[string]any)
+		if !valid {
+			return false, ephemeralTargets, deny("HostConfig.Tmpfs must be an object")
+		}
+		tmpfsModified, err := p.validateAndRewriteHostTmpfs(tmpfsMap)
+		if err != nil {
+			return false, ephemeralTargets, err
+		}
+		if tmpfsModified {
+			hc[tKey] = tmpfsMap
+			modified = true
+		}
+	}
+
 	return modified, ephemeralTargets, nil
 }
 
@@ -1875,6 +1891,99 @@ func sanitizeBindOptions(opts string, forceRO bool) (string, error) {
 	return strings.Join(tokens, ","), nil
 }
 
+func (p *Policy) tmpfsMemoryCap() int64 {
+	if p.MaxLimits.MemoryBytes > 0 {
+		return p.MaxLimits.MemoryBytes
+	}
+	if p.DefaultLimits.MemoryBytes > 0 {
+		return p.DefaultLimits.MemoryBytes
+	}
+	return 0
+}
+
+func parseTmpfsSizeBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty tmpfs size")
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("invalid tmpfs size %q", raw)
+	}
+	num, err := strconv.ParseInt(s[:i], 10, 64)
+	if err != nil || num <= 0 {
+		return 0, fmt.Errorf("invalid tmpfs size %q", raw)
+	}
+	suffix := strings.ToLower(strings.TrimSpace(s[i:]))
+	var mult int64
+	switch suffix {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = 1024
+	case "m", "mb", "mib":
+		mult = 1024 * 1024
+	case "g", "gb", "gib":
+		mult = 1024 * 1024 * 1024
+	case "t", "tb", "tib":
+		mult = 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, fmt.Errorf("unsupported tmpfs size unit %q", suffix)
+	}
+	if num > math.MaxInt64/mult {
+		return 0, fmt.Errorf("tmpfs size %q overflows int64", raw)
+	}
+	return num * mult, nil
+}
+
+func (p *Policy) validateAndRewriteHostTmpfs(tmpfsMap map[string]any) (bool, error) {
+	memCap := p.tmpfsMemoryCap()
+	modified := false
+	for mntTarget, rawOpts := range tmpfsMap {
+		if strings.TrimSpace(mntTarget) == "" {
+			return false, deny("HostConfig.Tmpfs target path cannot be empty")
+		}
+		optStr, valid := asString(rawOpts)
+		if !valid {
+			return false, deny("HostConfig.Tmpfs[%q] options must be a string", mntTarget)
+		}
+		var tokens []string
+		hasSize := false
+		for _, rawTok := range strings.Split(optStr, ",") {
+			tok := strings.TrimSpace(rawTok)
+			if tok == "" {
+				continue
+			}
+			tokens = append(tokens, tok)
+			if strings.HasPrefix(strings.ToLower(tok), "size=") {
+				if hasSize {
+					return false, deny("HostConfig.Tmpfs[%q] specifies duplicate size= options", mntTarget)
+				}
+				hasSize = true
+				if memCap > 0 {
+					valPart := tok[len("size="):]
+					sz, err := parseTmpfsSizeBytes(valPart)
+					if err != nil {
+						return false, deny("HostConfig.Tmpfs[%q] invalid size %q: %v", mntTarget, valPart, err)
+					}
+					if sz > memCap {
+						return false, deny("HostConfig.Tmpfs[%q] size=%d exceeds maxLimits.memoryBytes (%d)", mntTarget, sz, memCap)
+					}
+				}
+			}
+		}
+		if memCap > 0 && !hasSize {
+			tokens = append(tokens, fmt.Sprintf("size=%d", memCap))
+			tmpfsMap[mntTarget] = strings.Join(tokens, ",")
+			modified = true
+		}
+	}
+	return modified, nil
+}
+
 func (p *Policy) validateAndRewriteMountObj(m map[string]any) (bool, string, error) {
 	_, typeRaw, _ := getKeyCI(m, "Type")
 	mType, valid := asString(typeRaw)
@@ -1888,6 +1997,48 @@ func (p *Policy) validateAndRewriteMountObj(m map[string]any) (bool, string, err
 
 	switch lt {
 	case "tmpfs":
+		memCap := p.tmpfsMemoryCap()
+		optKey, optRaw, hasOpt := getKeyCI(m, "TmpfsOptions")
+		if hasOpt && optRaw != nil {
+			optMap, ok := optRaw.(map[string]any)
+			if !ok {
+				return false, "", deny("Mount.TmpfsOptions must be an object")
+			}
+			sbKey, sbRaw, hasSB := getKeyCI(optMap, "SizeBytes")
+			if hasSB && sbRaw != nil {
+				sb, valid := asInt64(sbRaw)
+				if !valid || sb < 0 {
+					return false, "", deny("Mount.TmpfsOptions.SizeBytes must be a non-negative integer")
+				}
+				if memCap > 0 {
+					if sb > memCap {
+						return false, "", deny("Mount.TmpfsOptions.SizeBytes (%d) exceeds maxLimits.memoryBytes (%d)", sb, memCap)
+					}
+					if sb == 0 {
+						optMap[sbKey] = memCap
+						m[optKey] = optMap
+						return true, "", nil
+					}
+				}
+				return false, "", nil
+			}
+			if memCap > 0 {
+				if hasSB {
+					delete(optMap, sbKey)
+				}
+				optMap["SizeBytes"] = memCap
+				m[optKey] = optMap
+				return true, "", nil
+			}
+			return false, "", nil
+		}
+		if memCap > 0 {
+			if hasOpt {
+				delete(m, optKey)
+			}
+			m["TmpfsOptions"] = map[string]any{"SizeBytes": memCap}
+			return true, "", nil
+		}
 		return false, "", nil
 	case "volume":
 		hasNamedSrc := false

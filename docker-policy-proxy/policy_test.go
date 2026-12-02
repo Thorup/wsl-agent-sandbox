@@ -2384,3 +2384,118 @@ func TestEventsStreamDoesNotStarvePeriodicReconciliation(t *testing.T) {
 		t.Fatalf("expected %q to be unmounted after disappearance, got %v", activeBind, unmounted)
 	}
 }
+
+func TestTmpfsMemoryLimits(t *testing.T) {
+	const cap512M = int64(512 * 1024 * 1024)
+	pol := &Policy{
+		Enabled: true,
+		DefaultLimits: ResourceLimits{
+			MemoryBytes: 256 * 1024 * 1024,
+		},
+		MaxLimits: ResourceLimits{
+			MemoryBytes: cap512M,
+		},
+	}
+
+	// 1. Mount Type=tmpfs exceeding MaxLimits.MemoryBytes is rejected.
+	overMount, _ := json.Marshal(map[string]any{
+		"Image": "alpine",
+		"HostConfig": map[string]any{
+			"Mounts": []map[string]any{
+				{
+					"Type":         "tmpfs",
+					"Target":       "/tmp",
+					"TmpfsOptions": map[string]any{"SizeBytes": int64(1024 * 1024 * 1024)},
+				},
+			},
+		},
+	})
+	if _, _, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", overMount); err == nil {
+		t.Fatalf("expected Mount tmpfs SizeBytes > MaxLimits.MemoryBytes to be denied")
+	}
+
+	// 2. Mount Type=tmpfs with missing or 0 SizeBytes gets capped to MaxLimits.MemoryBytes.
+	for _, tc := range []struct {
+		name  string
+		mount map[string]any
+	}{
+		{"missing_options", map[string]any{"Type": "tmpfs", "Target": "/tmp"}},
+		{"zero_size", map[string]any{"Type": "tmpfs", "Target": "/tmp", "TmpfsOptions": map[string]any{"SizeBytes": 0}}},
+	} {
+		b, _ := json.Marshal(map[string]any{
+			"Image":      "alpine",
+			"HostConfig": map[string]any{"Mounts": []map[string]any{tc.mount}},
+		})
+		out, mod, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", b)
+		if err != nil || !mod {
+			t.Fatalf("%s: expected rewrite to inject SizeBytes=%d, got err=%v mod=%v", tc.name, cap512M, err, mod)
+		}
+		if !strings.Contains(string(out), `"SizeBytes":536870912`) {
+			t.Fatalf("%s: expected injected SizeBytes=536870912 in %s", tc.name, string(out))
+		}
+	}
+
+	// 3. Mount Type=tmpfs within cap is allowed cleanly.
+	okMount, _ := json.Marshal(map[string]any{
+		"Image": "alpine",
+		"HostConfig": map[string]any{
+			"Mounts": []map[string]any{
+				{
+					"Type":         "tmpfs",
+					"Target":       "/tmp",
+					"TmpfsOptions": map[string]any{"SizeBytes": int64(64 * 1024 * 1024)},
+				},
+			},
+		},
+	})
+	if _, _, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", okMount); err != nil {
+		t.Fatalf("expected within-cap Mount tmpfs to succeed, got %v", err)
+	}
+
+	// 4. HostConfig.Tmpfs with oversized, percentage, zero, or invalid size= is rejected.
+	for _, opt := range []string{"rw,size=2g", "size=600m", "size=50%", "size=0", "size=badunit"} {
+		b, _ := json.Marshal(map[string]any{
+			"Image": "alpine",
+			"HostConfig": map[string]any{
+				"Tmpfs": map[string]any{"/tmp": opt},
+			},
+		})
+		if _, _, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", b); err == nil {
+			t.Fatalf("expected HostConfig.Tmpfs %q to be denied under %d cap", opt, cap512M)
+		}
+	}
+
+	// 5. HostConfig.Tmpfs within cap succeeds, and uncapped HostConfig.Tmpfs gets size=<cap> injected.
+	okTmpfs, _ := json.Marshal(map[string]any{
+		"Image": "alpine",
+		"HostConfig": map[string]any{
+			"Tmpfs": map[string]any{"/run": "rw,noexec,nosuid,size=65536k"},
+		},
+	})
+	if _, _, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", okTmpfs); err != nil {
+		t.Fatalf("expected within-cap HostConfig.Tmpfs to succeed, got %v", err)
+	}
+
+	uncappedTmpfs, _ := json.Marshal(map[string]any{
+		"Image": "alpine",
+		"HostConfig": map[string]any{
+			"Tmpfs": map[string]any{"/tmp": "rw,noexec", "/empty": ""},
+		},
+	})
+	out, mod, err := pol.ProcessJSONBody(http.MethodPost, "/containers/create", uncappedTmpfs)
+	if err != nil || !mod {
+		t.Fatalf("expected uncapped HostConfig.Tmpfs to be rewritten, got err=%v mod=%v", err, mod)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	hc := parsed["HostConfig"].(map[string]any)
+	tmpfsOut := hc["Tmpfs"].(map[string]any)
+	if tmpfsOut["/tmp"] != "rw,noexec,size=536870912" {
+		t.Fatalf("expected /tmp to have injected size=536870912, got %q", tmpfsOut["/tmp"])
+	}
+	if tmpfsOut["/empty"] != "size=536870912" {
+		t.Fatalf("expected /empty to have injected size=536870912, got %q", tmpfsOut["/empty"])
+	}
+}
