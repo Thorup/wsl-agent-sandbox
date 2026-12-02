@@ -472,6 +472,64 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         with open(outside_target, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "DO_NOT_DELETE\n")
 
+    def test_ssh_agent_pid_tracking_verifies_comm_uid_and_rejects_pkill(self):
+        ns = self._load_ns()
+        for script_rel in ("box-seed-secrets.sh", "box-ssh-agent-ctl.sh"):
+            with open(os.path.join(REPO_ROOT, "scripts", "linux", script_rel), "r", encoding="utf-8") as f:
+                self.assertNotIn("pkill", f.read(), f"{script_rel} must not invoke pkill")
+
+        proc_root = os.path.join(self.tmp_dir.name, "fake-proc")
+        run_dir = os.path.join(self.tmp_dir.name, "run-ssh-pid")
+        os.makedirs(run_dir, exist_ok=True)
+        sock_path = os.path.join(run_dir, "upstream.sock")
+        pid_file = os.path.join(run_dir, "upstream.pid")
+
+        def write_fake_proc(pid, comm, uid, cmdline_args):
+            pdir = os.path.join(proc_root, str(pid))
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "comm"), "w", encoding="utf-8") as f:
+                f.write(f"{comm}\n")
+            with open(os.path.join(pdir, "status"), "w", encoding="utf-8") as f:
+                f.write(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            with open(os.path.join(pdir, "cmdline"), "wb") as f:
+                f.write(b"\x00".join(a.encode("utf-8") for a in cmdline_args) + b"\x00")
+
+        # 1. Valid root ssh-agent for our socket is verified and signaled
+        write_fake_proc(4242, "ssh-agent", 0, ["ssh-agent", "-s", "-a", sock_path])
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write("4242\n")
+        signals_sent = []
+
+        def fake_kill(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError()
+            signals_sent.append((pid, sig))
+
+        self.assertTrue(ns["verify_upstream_ssh_agent_pid"](4242, expected_sock=sock_path, proc_root=proc_root, expected_uid=0))
+        ns["stop_upstream_ssh_agent"](pid_file=pid_file, sock_path=sock_path, proc_root=proc_root, expected_uid=0, kill_fn=fake_kill)
+        self.assertEqual(len(signals_sent), 1)
+        self.assertEqual(signals_sent[0][0], 4242)
+        self.assertFalse(os.path.exists(pid_file))
+
+        # 2. PID reused by non-ssh-agent (comm != ssh-agent) is NOT signaled
+        write_fake_proc(5252, "python3", 0, ["python3", "-m", "http.server"])
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write("5252\n")
+        signals_sent.clear()
+        self.assertFalse(ns["verify_upstream_ssh_agent_pid"](5252, expected_sock=sock_path, proc_root=proc_root, expected_uid=0))
+        ns["stop_upstream_ssh_agent"](pid_file=pid_file, sock_path=sock_path, proc_root=proc_root, expected_uid=0, kill_fn=fake_kill)
+        self.assertEqual(signals_sent, [])
+
+        # 3. Non-root UID (uid != 0) or mismatched socket is NOT signaled
+        write_fake_proc(6262, "ssh-agent", 1000, ["ssh-agent", "-s", "-a", sock_path])
+        write_fake_proc(7272, "ssh-agent", 0, ["ssh-agent", "-s", "-a", "/tmp/other.sock"])
+        self.assertFalse(ns["verify_upstream_ssh_agent_pid"](6262, expected_sock=sock_path, proc_root=proc_root, expected_uid=0))
+        self.assertFalse(ns["verify_upstream_ssh_agent_pid"](7272, expected_sock=sock_path, proc_root=proc_root, expected_uid=0))
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write("6262\n")
+        ns["stop_upstream_ssh_agent"](pid_file=pid_file, sock_path=sock_path, proc_root=proc_root, expected_uid=0, kill_fn=fake_kill)
+        self.assertEqual(signals_sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

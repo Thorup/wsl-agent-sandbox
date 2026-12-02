@@ -2273,11 +2273,73 @@ def cancel_ttl_timer(svc_name):
 
 SSH_AGENT_DIR = "/run/box-root/ssh-agent"
 SSH_AGENT_UPSTREAM_SOCK = os.path.join(SSH_AGENT_DIR, "upstream.sock")
+SSH_AGENT_PID_FILE = os.path.join(SSH_AGENT_DIR, "upstream.pid")
 SSH_AGENT_STATE_FILE = "/etc/wsl-agent-sandbox/ssh-agent-keys.json"
 SSH_AGENT_LEGACY_STATE_FILE = os.path.join(SSH_AGENT_DIR, "root-keys.json")
 SSH_AGENT_ALLOWLIST_FILE = "/etc/wsl-agent-sandbox/ssh-agent-allowlist.json"
 SSH_AGENT_ENV_FILE = os.path.join(ENV_D_DIR, "90-ssh-agent-proxy.env")
 SSH_AGENT_CTL = "/usr/local/sbin/box-ssh-agent-ctl.sh"
+
+
+def verify_upstream_ssh_agent_pid(pid, expected_sock=None, proc_root="/proc", expected_uid=None):
+    """Verify PID corresponds to our root upstream ssh-agent process before signaling."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    if expected_uid is None:
+        expected_uid = os.geteuid()
+    proc_dir = os.path.join(proc_root, str(pid))
+    try:
+        with open(os.path.join(proc_dir, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            if f.read().strip() != "ssh-agent":
+                return False
+        uid_ok = False
+        with open(os.path.join(proc_dir, "status"), "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    if len(parts) >= 3 and int(parts[1]) == expected_uid and int(parts[2]) == expected_uid:
+                        uid_ok = True
+                    break
+        if not uid_ok:
+            return False
+        if expected_sock:
+            with open(os.path.join(proc_dir, "cmdline"), "rb") as f:
+                args = [a.decode("utf-8", errors="replace") for a in f.read().split(b"\x00") if a]
+            if expected_sock not in args:
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def stop_upstream_ssh_agent(pid_file=None, sock_path=None, proc_root="/proc", expected_uid=None, kill_fn=os.kill):
+    """Stop upstream ssh-agent only after verifying its tracked PID via /proc."""
+    pid_path = pid_file or SSH_AGENT_PID_FILE
+    expected_sock = SSH_AGENT_UPSTREAM_SOCK if sock_path is None else sock_path
+    raw = read_root_file_nofollow(pid_path)
+    if raw is not None:
+        raw_pid = raw.strip()
+        if raw_pid.isdigit():
+            pid = int(raw_pid)
+            if verify_upstream_ssh_agent_pid(pid, expected_sock=expected_sock, proc_root=proc_root, expected_uid=expected_uid):
+                try:
+                    kill_fn(pid, signal.SIGTERM)
+                except OSError:
+                    pid = 0
+                if pid:
+                    for _ in range(20):
+                        try:
+                            kill_fn(pid, 0)
+                        except OSError:
+                            pid = 0
+                            break
+                        time.sleep(0.05)
+                    if pid and verify_upstream_ssh_agent_pid(pid, expected_sock=expected_sock, proc_root=proc_root, expected_uid=expected_uid):
+                        try:
+                            kill_fn(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+    remove_file_quiet(pid_path)
 
 def load_root_ssh_agent_services():
     if not os.path.isfile(SSH_AGENT_STATE_FILE):
@@ -2347,9 +2409,14 @@ def sync_root_ssh_agent_state(agent_services_map):
             os.chmod(SSH_AGENT_DIR, 0o700)
             probe = subprocess.run(["ssh-add", "-l"], env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if probe.returncode not in (0, 1):
+                stop_upstream_ssh_agent()
                 remove_file_quiet(SSH_AGENT_UPSTREAM_SOCK)
-                subprocess.run(["ssh-agent", "-a", SSH_AGENT_UPSTREAM_SOCK], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                agent_proc = subprocess.run(["ssh-agent", "-s", "-a", SSH_AGENT_UPSTREAM_SOCK], check=True, text=True, capture_output=True)
                 os.chmod(SSH_AGENT_UPSTREAM_SOCK, 0o600)
+                pid_match = re.search(r"SSH_AGENT_PID=(\d+)", agent_proc.stdout or "")
+                if not pid_match or int(pid_match.group(1)) <= 1:
+                    raise RuntimeError(f"Failed to parse SSH_AGENT_PID from ssh-agent output: {agent_proc.stdout!r}")
+                write_root_file(SSH_AGENT_PID_FILE, f"{int(pid_match.group(1))}\n", mode=0o600, dir_mode=0o700)
             subprocess.run(["ssh-add", "-D"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for priv_key in all_keys:
                 add_proc = subprocess.run(["ssh-add", "-"], input=priv_key, text=True, env=env, check=False, capture_output=True)
@@ -2364,9 +2431,9 @@ def sync_root_ssh_agent_state(agent_services_map):
     else:
         if os.path.isfile(SSH_AGENT_CTL):
             subprocess.run([SSH_AGENT_CTL, "stop-upstream"], check=False)
-        if os.path.exists(SSH_AGENT_UPSTREAM_SOCK):
+        if os.path.exists(SSH_AGENT_UPSTREAM_SOCK) or os.path.lexists(SSH_AGENT_PID_FILE):
             subprocess.run(["ssh-add", "-D"], env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["pkill", "-f", SSH_AGENT_UPSTREAM_SOCK], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stop_upstream_ssh_agent()
             remove_file_quiet(SSH_AGENT_UPSTREAM_SOCK)
         remove_file_quiet(SSH_AGENT_STATE_FILE)
         remove_file_quiet(SSH_AGENT_ALLOWLIST_FILE)

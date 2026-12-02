@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -216,6 +217,7 @@ class SshAgentProxyTests(unittest.TestCase):
             allowlist_file = os.path.join(tmpdir, "ssh-agent-allowlist.json")
             agent_dir = os.path.join(tmpdir, "box-root", "ssh-agent")
             upstream_sock = os.path.join(agent_dir, "upstream.sock")
+            pid_file = os.path.join(agent_dir, "upstream.pid")
 
             with open(keys_file, "w", encoding="utf-8") as f:
                 json.dump({"services": {"git": [{"name": "id_test", "privateKey": priv_pem}]}}, f)
@@ -228,16 +230,27 @@ class SshAgentProxyTests(unittest.TestCase):
                 SSH_AGENT_ALLOWLIST_FILE=allowlist_file,
                 SSH_AGENT_DIR=agent_dir,
                 SSH_AGENT_UPSTREAM_SOCK=upstream_sock,
+                SSH_AGENT_PID_FILE=pid_file,
             )
 
-            # First ensure-upstream starts ssh-agent and loads key
+            tracked_pid = None
+            # First ensure-upstream starts ssh-agent, writes 0600 upstream.pid, and loads key
             p1 = subprocess.run(["bash", str(CTL_SCRIPT_PATH), "ensure-upstream"], env=env, capture_output=True, text=True)
             self.assertEqual(p1.returncode, 0, f"ensure-upstream #1 failed: {p1.stderr}")
             self.assertTrue(os.path.exists(upstream_sock))
+            self.assertTrue(os.path.isfile(pid_file))
+            self.assertEqual(os.stat(pid_file).st_mode & 0o777, 0o600)
+            with open(pid_file, "r", encoding="utf-8") as pf:
+                tracked_pid = int(pf.read().strip())
+            self.assertGreater(tracked_pid, 1)
+            with open(f"/proc/{tracked_pid}/comm", "r", encoding="utf-8") as cf:
+                self.assertEqual(cf.read().strip(), "ssh-agent")
 
             # Second ensure-upstream is idempotent
             p2 = subprocess.run(["bash", str(CTL_SCRIPT_PATH), "ensure-upstream"], env=env, capture_output=True, text=True)
             self.assertEqual(p2.returncode, 0, f"ensure-upstream #2 failed: {p2.stderr}")
+            with open(pid_file, "r", encoding="utf-8") as pf:
+                self.assertEqual(int(pf.read().strip()), tracked_pid)
 
             # Verify exactly 1 key loaded
             ls_proc = subprocess.run(
@@ -249,14 +262,64 @@ class SshAgentProxyTests(unittest.TestCase):
             self.assertEqual(ls_proc.returncode, 0, f"ssh-add -l failed: {ls_proc.stderr}")
             self.assertEqual(len([line for line in ls_proc.stdout.splitlines() if line.strip()]), 1)
 
-            # stop-upstream cleans up socket, keys file, allowlist file, and agent
+            # stop-upstream cleans up socket, pid file, keys file, allowlist file, and agent process
             p3 = subprocess.run(["bash", str(CTL_SCRIPT_PATH), "stop-upstream"], env=env, capture_output=True, text=True)
             self.assertEqual(p3.returncode, 0, f"stop-upstream failed: {p3.stderr}")
             self.assertFalse(os.path.exists(upstream_sock))
+            self.assertFalse(os.path.exists(pid_file))
             self.assertFalse(os.path.exists(keys_file))
             self.assertFalse(os.path.exists(allowlist_file))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(tracked_pid, 0)
+            tracked_pid = None
         finally:
-            subprocess.run(["pkill", "-f", os.path.join(tmpdir, "box-root", "ssh-agent", "upstream.sock")], check=False)
+            if tracked_pid is not None:
+                try:
+                    with open(f"/proc/{tracked_pid}/comm", "r", encoding="utf-8") as cf:
+                        if cf.read().strip() == "ssh-agent":
+                            os.kill(tracked_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_ctl_refuses_to_signal_non_ssh_agent_pid_and_no_pkill_f(self):
+        for rel in ("box-ssh-agent-ctl.sh", "box-seed-secrets.sh"):
+            with open(REPO_ROOT / "scripts" / "linux" / rel, "r", encoding="utf-8") as f:
+                self.assertNotIn("pkill", f.read(), f"{rel} must not use pkill")
+
+        if os.name == "nt" or not shutil.which("sleep"):
+            self.skipTest("POSIX /proc and sleep required")
+
+        tmpdir = tempfile.mkdtemp(prefix="ssh-ctl-pid-mismatch-")
+        decoy = None
+        try:
+            agent_dir = os.path.join(tmpdir, "box-root", "ssh-agent")
+            os.makedirs(agent_dir, exist_ok=True)
+            upstream_sock = os.path.join(agent_dir, "upstream.sock")
+            pid_file = os.path.join(agent_dir, "upstream.pid")
+            keys_file = os.path.join(tmpdir, "ssh-agent-keys.json")
+            allowlist_file = os.path.join(tmpdir, "ssh-agent-allowlist.json")
+
+            decoy = subprocess.Popen(["sleep", "30"])
+            with open(pid_file, "w", encoding="utf-8") as pf:
+                pf.write(f"{decoy.pid}\n")
+
+            env = dict(
+                os.environ,
+                SSH_AGENT_KEYS_FILE=keys_file,
+                SSH_AGENT_ALLOWLIST_FILE=allowlist_file,
+                SSH_AGENT_DIR=agent_dir,
+                SSH_AGENT_UPSTREAM_SOCK=upstream_sock,
+                SSH_AGENT_PID_FILE=pid_file,
+            )
+            p = subprocess.run(["bash", str(CTL_SCRIPT_PATH), "stop-upstream"], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIsNone(decoy.poll(), "stop-upstream must not kill non-ssh-agent PID")
+            self.assertFalse(os.path.exists(pid_file))
+        finally:
+            if decoy is not None and decoy.poll() is None:
+                decoy.terminate()
+                decoy.wait(timeout=5)
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_ctl_ensure_upstream_fails_when_allowlist_has_blobs_but_keys_missing(self):

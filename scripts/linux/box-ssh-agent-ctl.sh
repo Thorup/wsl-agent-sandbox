@@ -9,6 +9,123 @@ SSH_AGENT_KEYS_FILE="${SSH_AGENT_KEYS_FILE:-/etc/wsl-agent-sandbox/ssh-agent-key
 SSH_AGENT_ALLOWLIST_FILE="${SSH_AGENT_ALLOWLIST_FILE:-/etc/wsl-agent-sandbox/ssh-agent-allowlist.json}"
 SSH_AGENT_DIR="${SSH_AGENT_DIR:-/run/box-root/ssh-agent}"
 SSH_AGENT_UPSTREAM_SOCK="${SSH_AGENT_UPSTREAM_SOCK:-${SSH_AGENT_DIR}/upstream.sock}"
+SSH_AGENT_PID_FILE="${SSH_AGENT_PID_FILE:-${SSH_AGENT_DIR}/upstream.pid}"
+
+write_pid_file() {
+  local pid_val="$1"
+  python3 - "${SSH_AGENT_PID_FILE}" "${pid_val}" <<'PYEOF'
+import os
+import sys
+
+pid_file, raw_pid = sys.argv[1], sys.argv[2].strip()
+if not raw_pid.isdigit() or int(raw_pid) <= 1:
+    raise SystemExit(f"Refusing invalid ssh-agent PID: {raw_pid!r}")
+
+parent = os.path.dirname(os.path.abspath(pid_file))
+os.makedirs(parent, mode=0o700, exist_ok=True)
+if os.path.islink(parent):
+    raise SystemExit(f"Refusing symlink parent directory at {parent}")
+if os.path.islink(pid_file) or os.path.isdir(pid_file):
+    raise SystemExit(f"Refusing symlink or directory at {pid_file}")
+
+parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+tmp_name = f".upstream.pid.tmp.{os.getpid()}"
+fd = None
+try:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+    os.fchmod(fd, 0o600)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.fchown(fd, 0, 0)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        fd = None
+        f.write(f"{int(raw_pid)}\n")
+        f.flush()
+    os.replace(tmp_name, os.path.basename(pid_file), src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+finally:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    os.close(parent_fd)
+PYEOF
+}
+
+stop_upstream_by_pid() {
+  if [[ ! -f "${SSH_AGENT_PID_FILE}" ]] || [[ -L "${SSH_AGENT_PID_FILE}" ]]; then
+    return 0
+  fi
+  python3 - "${SSH_AGENT_PID_FILE}" "${SSH_AGENT_UPSTREAM_SOCK}" <<'PYEOF'
+import os
+import signal
+import sys
+import time
+
+pid_file, expected_sock = sys.argv[1], sys.argv[2]
+try:
+    if os.path.islink(pid_file):
+        raise SystemExit(0)
+    with open(pid_file, "r", encoding="utf-8") as f:
+        raw_pid = f.read().strip()
+except OSError:
+    raise SystemExit(0)
+
+if not raw_pid.isdigit():
+    raise SystemExit(0)
+pid = int(raw_pid)
+if pid <= 1:
+    raise SystemExit(0)
+
+expected_uid = os.geteuid()
+
+def _is_verified_upstream_agent(target_pid):
+    proc_dir = f"/proc/{target_pid}"
+    try:
+        with open(os.path.join(proc_dir, "comm"), "r", encoding="utf-8", errors="replace") as f:
+            if f.read().strip() != "ssh-agent":
+                return False
+        uid_ok = False
+        with open(os.path.join(proc_dir, "status"), "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    if len(parts) >= 3 and int(parts[1]) == expected_uid and int(parts[2]) == expected_uid:
+                        uid_ok = True
+                    break
+        if not uid_ok:
+            return False
+        if expected_sock:
+            with open(os.path.join(proc_dir, "cmdline"), "rb") as f:
+                args = [a.decode("utf-8", errors="replace") for a in f.read().split(b"\x00") if a]
+            if expected_sock not in args:
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+if not _is_verified_upstream_agent(pid):
+    raise SystemExit(0)
+
+try:
+    os.kill(pid, signal.SIGTERM)
+except OSError:
+    raise SystemExit(0)
+
+for _ in range(20):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        raise SystemExit(0)
+    time.sleep(0.05)
+
+if _is_verified_upstream_agent(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PYEOF
+}
 
 count_allowlist_blobs() {
   if [[ ! -f "${SSH_AGENT_ALLOWLIST_FILE}" ]]; then
@@ -72,9 +189,17 @@ PYEOF
   local probe_rc=0
   SSH_AUTH_SOCK="${SSH_AGENT_UPSTREAM_SOCK}" ssh-add -l >/dev/null 2>&1 || probe_rc=$?
   if [[ "${probe_rc}" -ne 0 ]] && [[ "${probe_rc}" -ne 1 ]]; then
-    rm -f "${SSH_AGENT_UPSTREAM_SOCK}"
-    (umask 0077 && ssh-agent -a "${SSH_AGENT_UPSTREAM_SOCK}" >/dev/null)
+    stop_upstream_by_pid
+    rm -f "${SSH_AGENT_UPSTREAM_SOCK}" "${SSH_AGENT_PID_FILE}"
+    local agent_out agent_pid
+    agent_out="$(umask 0077 && ssh-agent -s -a "${SSH_AGENT_UPSTREAM_SOCK}")"
     chmod 0600 "${SSH_AGENT_UPSTREAM_SOCK}"
+    agent_pid="$(printf '%s\n' "${agent_out}" | sed -n 's/.*SSH_AGENT_PID=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    if [[ -z "${agent_pid}" ]]; then
+      echo "ERROR: failed to parse SSH_AGENT_PID from ssh-agent output" >&2
+      return 1
+    fi
+    write_pid_file "${agent_pid}"
   fi
 
   python3 - "${SSH_AGENT_KEYS_FILE}" "${SSH_AGENT_UPSTREAM_SOCK}" <<'PYEOF'
@@ -109,10 +234,9 @@ PYEOF
 stop_upstream() {
   if [[ -S "${SSH_AGENT_UPSTREAM_SOCK}" ]] || [[ -e "${SSH_AGENT_UPSTREAM_SOCK}" ]]; then
     SSH_AUTH_SOCK="${SSH_AGENT_UPSTREAM_SOCK}" ssh-add -D >/dev/null 2>&1 || true
-    pkill -f "${SSH_AGENT_UPSTREAM_SOCK}" >/dev/null 2>&1 || true
-    rm -f "${SSH_AGENT_UPSTREAM_SOCK}"
   fi
-  rm -f "${SSH_AGENT_KEYS_FILE}" "${SSH_AGENT_ALLOWLIST_FILE}"
+  stop_upstream_by_pid
+  rm -f "${SSH_AGENT_UPSTREAM_SOCK}" "${SSH_AGENT_PID_FILE}" "${SSH_AGENT_KEYS_FILE}" "${SSH_AGENT_ALLOWLIST_FILE}"
 }
 
 case "${1:-}" in
