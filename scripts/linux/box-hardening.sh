@@ -10,6 +10,7 @@ BOX_ROOT="/run/box-root"
 PRIVATE_WSL_MNT="${BOX_ROOT}/mnt-wsl"
 
 DRY_RUN_NFT=0
+FIREWALL_ONLY=0
 if [[ "${1:-}" == "--dry-run-nft" ]]; then
   if [[ "$#" -ne 4 ]]; then
     echo "[box-hardening] ERROR: --dry-run-nft requires <policy_file> <host_ips_file> <nft_conf_file>" >&2
@@ -19,6 +20,15 @@ if [[ "${1:-}" == "--dry-run-nft" ]]; then
   POLICY_FILE="$2"
   HOST_IPS_FILE="$3"
   NFT_CONF_FILE="$4"
+elif [[ "${1:-}" == "--firewall-only" ]]; then
+  if [[ "$#" -ne 1 ]]; then
+    echo "[box-hardening] ERROR: --firewall-only takes no additional arguments" >&2
+    exit 2
+  fi
+  FIREWALL_ONLY=1
+elif [[ "$#" -ne 0 ]]; then
+  echo "[box-hardening] ERROR: unknown argument: $1" >&2
+  exit 2
 fi
 
 log() {
@@ -30,7 +40,7 @@ if [[ ! -f "${POLICY_FILE}" ]]; then
   exit 1
 fi
 
-if [[ "${DRY_RUN_NFT}" -eq 0 ]]; then
+if [[ "${DRY_RUN_NFT}" -eq 0 && "${FIREWALL_ONLY}" -eq 0 ]]; then
 # 1. Isolate /mnt/wsl and /mnt/wslg per-distro without propagating unmounts to other distros.
 mkdir -p "${BOX_ROOT}"
 chmod 0700 "${BOX_ROOT}"
@@ -126,11 +136,13 @@ enforce_sudo_hardening() {
   done
 }
 
-enforce_sudo_hardening
+if [[ "${DRY_RUN_NFT}" -eq 0 && "${FIREWALL_ONLY}" -eq 0 ]]; then
+  enforce_sudo_hardening
+fi
 
 # 2. Parse policy.json with Python 3 to apply shared folders, Docker bind mirrors,
 #    docker-policy.json, and per-UID nftables rules atomically.
-BOX_DRY_RUN_NFT="${DRY_RUN_NFT}" python3 - "${POLICY_FILE}" "${HOST_IPS_FILE}" "${DOCKER_POLICY_FILE}" "${NFT_CONF_FILE}" "${PRIVATE_WSL_MNT}" "${VERIFY_POLICY_FILE}" <<'PYEOF'
+BOX_DRY_RUN_NFT="${DRY_RUN_NFT}" BOX_FIREWALL_ONLY="${FIREWALL_ONLY}" python3 - "${POLICY_FILE}" "${HOST_IPS_FILE}" "${DOCKER_POLICY_FILE}" "${NFT_CONF_FILE}" "${PRIVATE_WSL_MNT}" "${VERIFY_POLICY_FILE}" <<'PYEOF'
 import hashlib
 import ipaddress
 import json
@@ -143,6 +155,7 @@ import tempfile
 
 policy_file, host_ips_file, docker_policy_file, nft_conf_file, private_wsl_mnt, verify_policy_file = sys.argv[1:7]
 dry_run_nft = os.environ.get("BOX_DRY_RUN_NFT") == "1"
+firewall_only = os.environ.get("BOX_FIREWALL_ONLY") == "1"
 maintenance_egress_open = os.environ.get("BOX_MAINTENANCE_EGRESS_OPEN") == "1"
 resolv_conf_path = os.environ.get("BOX_RESOLV_CONF", "/etc/resolv.conf")
 
@@ -651,6 +664,97 @@ if not dry_run_nft:
         os.path.join(private_wsl_mnt, "resolv.conf"),
         has_loopback0=os.path.isdir("/sys/class/net/loopback0"),
     )
+
+# --- C. Per-UID nftables firewall (table inet wsl_agent_sandbox) ---
+has_loopback0 = run(["ip", "link", "show", "loopback0"], check=False).returncode == 0
+nft_text, block_host_and_lan, egress_cfg = render_nftables_rules(has_loopback0=has_loopback0, probe_log_support=True)
+
+egress_port, cred_port = deterministic_proxy_ports(agent_uid)
+egress_cfg_file = "/etc/wsl-agent-sandbox/egress-allowlist.json"
+egress_cfg_tmp = f"{egress_cfg_file}.tmp.{os.getpid()}"
+with open(egress_cfg_tmp, "w", encoding="utf-8") as f:
+    json.dump(egress_cfg, f, indent=2)
+os.chmod(egress_cfg_tmp, 0o600)
+os.replace(egress_cfg_tmp, egress_cfg_file)
+
+def sync_shared_nft_prerouting(enable_shared):
+    if enable_shared:
+        shared_script = (
+            f"table inet {SHARED_NFT_TABLE} {{\n"
+            "    chain prerouting {\n"
+            "        type filter hook prerouting priority mangle; policy accept;\n"
+            "    }\n"
+            "}\n"
+            f"flush chain inet {SHARED_NFT_TABLE} prerouting\n"
+            f'add rule inet {SHARED_NFT_TABLE} prerouting iifname "loopback0" ct mark set ct mark | {SHARED_MARK_HEX}\n'
+        )
+        r = subprocess.run(["nft", "-f", "-"], input=shared_script, text=True, capture_output=True)
+        if r.returncode != 0:
+            print(f"[box-hardening] ERROR loading {SHARED_NFT_TABLE}: {r.stderr}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        run(["nft", "delete", "table", "inet", SHARED_NFT_TABLE], check=False)
+
+def any_sandbox_mangle_tables_active():
+    res = run(["nft", "list", "tables", "inet"], check=False)
+    if res.returncode != 0:
+        return False
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "table" and parts[1] == "inet" and parts[2].startswith("wsl_agent_sandbox_"):
+            suffix = parts[2][len("wsl_agent_sandbox_"):]
+            if suffix.isdigit():
+                tbl = run(["nft", "list", "table", "inet", parts[2]], check=False)
+                if tbl.returncode == 0 and "chain mangle_output" in tbl.stdout:
+                    return True
+    return False
+
+def sync_mirrored_ip_rules(enable_uid, enable_shared):
+    masked_mark = f"{SHARED_MARK_HEX}/{SHARED_MARK_HEX}"
+    for fam, target, wsl_table in [("-4", "127.0.0.0/8", "127"), ("-6", "::1/128", "127")]:
+        legacy_and_uid_specs = [
+            ["pref", "0", "to", target, "fwmark", LEGACY_MARK_HEX, "lookup", wsl_table],
+            ["pref", "0", "to", target, "fwmark", SHARED_MARK_HEX, "lookup", wsl_table],
+            ["pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"],
+            ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", LEGACY_MARK_HEX, "lookup", "local"],
+            ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", SHARED_MARK_HEX, "lookup", "local"],
+        ]
+        for spec in legacy_and_uid_specs:
+            for _ in range(4):
+                r = run(["ip", fam, "rule", "del"] + spec, check=False)
+                if r.returncode != 0:
+                    break
+        if enable_uid:
+            existing = run(["ip", fam, "rule", "show"], check=False).stdout
+            target_prefix = target.split("/")[0]
+            has_shared = any(
+                ("0x2604/0x2604" in ln or masked_mark in ln)
+                and target_prefix in ln
+                and f"lookup {wsl_table}" in ln
+                for ln in existing.splitlines()
+            )
+            if not has_shared:
+                run(["ip", fam, "rule", "add", "pref", "0", "to", target, "fwmark", masked_mark, "lookup", wsl_table], check=False)
+            run(["ip", fam, "rule", "add", "pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"], check=False)
+        elif not enable_shared:
+            for mark_spec in (masked_mark, SHARED_MARK_HEX):
+                for _ in range(4):
+                    r = run(["ip", fam, "rule", "del", "pref", "0", "to", target, "fwmark", mark_spec, "lookup", wsl_table], check=False)
+                    if r.returncode != 0:
+                        break
+
+install_nftables_rules(nft_conf_file, nft_text)
+
+enable_uid_mirrored = bool(has_loopback0 and block_host_and_lan)
+enable_shared_mirrored = bool(has_loopback0 and (enable_uid_mirrored or any_sandbox_mangle_tables_active()))
+sync_shared_nft_prerouting(enable_shared_mirrored)
+sync_mirrored_ip_rules(enable_uid_mirrored, enable_shared_mirrored)
+
+print(f"[box-hardening] Loaded nftables table inet {NFT_TABLE} for UID {agent_uid} (blockHostAndLan={block_host_and_lan}, maintenanceEgressOpen={maintenance_egress_open}, firewallOnly={firewall_only}).")
+
+if firewall_only:
+    sys.exit(0)
+
 mount_errors = []
 shared_root = "/shared"
 os.makedirs(shared_root, mode=0o755, exist_ok=True)
@@ -911,93 +1015,6 @@ with open(verify_tmp, "w", encoding="utf-8") as f:
     json.dump(verify_policy, f, indent=2)
 os.chmod(verify_tmp, 0o644)
 os.replace(verify_tmp, verify_policy_file)
-
-# --- C. Per-UID nftables firewall (table inet wsl_agent_sandbox) ---
-has_loopback0 = run(["ip", "link", "show", "loopback0"], check=False).returncode == 0
-nft_text, block_host_and_lan, egress_cfg = render_nftables_rules(has_loopback0=has_loopback0, probe_log_support=True)
-
-egress_port, cred_port = deterministic_proxy_ports(agent_uid)
-egress_cfg_file = "/etc/wsl-agent-sandbox/egress-allowlist.json"
-egress_cfg_tmp = f"{egress_cfg_file}.tmp.{os.getpid()}"
-with open(egress_cfg_tmp, "w", encoding="utf-8") as f:
-    json.dump(egress_cfg, f, indent=2)
-os.chmod(egress_cfg_tmp, 0o600)
-os.replace(egress_cfg_tmp, egress_cfg_file)
-
-def sync_shared_nft_prerouting(enable_shared):
-    if enable_shared:
-        shared_script = (
-            f"table inet {SHARED_NFT_TABLE} {{\n"
-            "    chain prerouting {\n"
-            "        type filter hook prerouting priority mangle; policy accept;\n"
-            "    }\n"
-            "}\n"
-            f"flush chain inet {SHARED_NFT_TABLE} prerouting\n"
-            f'add rule inet {SHARED_NFT_TABLE} prerouting iifname "loopback0" ct mark set ct mark | {SHARED_MARK_HEX}\n'
-        )
-        r = subprocess.run(["nft", "-f", "-"], input=shared_script, text=True, capture_output=True)
-        if r.returncode != 0:
-            print(f"[box-hardening] ERROR loading {SHARED_NFT_TABLE}: {r.stderr}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        run(["nft", "delete", "table", "inet", SHARED_NFT_TABLE], check=False)
-
-def any_sandbox_mangle_tables_active():
-    res = run(["nft", "list", "tables", "inet"], check=False)
-    if res.returncode != 0:
-        return False
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[0] == "table" and parts[1] == "inet" and parts[2].startswith("wsl_agent_sandbox_"):
-            suffix = parts[2][len("wsl_agent_sandbox_"):]
-            if suffix.isdigit():
-                tbl = run(["nft", "list", "table", "inet", parts[2]], check=False)
-                if tbl.returncode == 0 and "chain mangle_output" in tbl.stdout:
-                    return True
-    return False
-
-def sync_mirrored_ip_rules(enable_uid, enable_shared):
-    masked_mark = f"{SHARED_MARK_HEX}/{SHARED_MARK_HEX}"
-    for fam, target, wsl_table in [("-4", "127.0.0.0/8", "127"), ("-6", "::1/128", "127")]:
-        legacy_and_uid_specs = [
-            ["pref", "0", "to", target, "fwmark", LEGACY_MARK_HEX, "lookup", wsl_table],
-            ["pref", "0", "to", target, "fwmark", SHARED_MARK_HEX, "lookup", wsl_table],
-            ["pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"],
-            ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", LEGACY_MARK_HEX, "lookup", "local"],
-            ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", SHARED_MARK_HEX, "lookup", "local"],
-        ]
-        for spec in legacy_and_uid_specs:
-            for _ in range(4):
-                r = run(["ip", fam, "rule", "del"] + spec, check=False)
-                if r.returncode != 0:
-                    break
-        if enable_uid:
-            existing = run(["ip", fam, "rule", "show"], check=False).stdout
-            target_prefix = target.split("/")[0]
-            has_shared = any(
-                ("0x2604/0x2604" in ln or masked_mark in ln)
-                and target_prefix in ln
-                and f"lookup {wsl_table}" in ln
-                for ln in existing.splitlines()
-            )
-            if not has_shared:
-                run(["ip", fam, "rule", "add", "pref", "0", "to", target, "fwmark", masked_mark, "lookup", wsl_table], check=False)
-            run(["ip", fam, "rule", "add", "pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"], check=False)
-        elif not enable_shared:
-            for mark_spec in (masked_mark, SHARED_MARK_HEX):
-                for _ in range(4):
-                    r = run(["ip", fam, "rule", "del", "pref", "0", "to", target, "fwmark", mark_spec, "lookup", wsl_table], check=False)
-                    if r.returncode != 0:
-                        break
-
-install_nftables_rules(nft_conf_file, nft_text)
-
-enable_uid_mirrored = bool(has_loopback0 and block_host_and_lan)
-enable_shared_mirrored = bool(has_loopback0 and (enable_uid_mirrored or any_sandbox_mangle_tables_active()))
-sync_shared_nft_prerouting(enable_shared_mirrored)
-sync_mirrored_ip_rules(enable_uid_mirrored, enable_shared_mirrored)
-
-print(f"[box-hardening] Loaded nftables table inet {NFT_TABLE} for UID {agent_uid} (blockHostAndLan={block_host_and_lan}, maintenanceEgressOpen={maintenance_egress_open}).")
 
 # --- D. Optional per-UID systemd resource quotas (user-<uid>.slice) ---
 slice_dir = f"/etc/systemd/system/user-{agent_uid}.slice.d"

@@ -488,6 +488,18 @@ class TestRepoContracts(unittest.TestCase):
             "Invoke-Destroy must clean up shared 0x00002604 ip rules when no other sandbox mangle tables remain",
         )
 
+        # Sync-HostIpsIfChanged must use --firewall-only mode in box-hardening.sh (#273)
+        with open(os.path.join(REPO_ROOT, "scripts", "lib", "Wsl.ps1"), encoding="utf-8") as f:
+            wsl_ps1 = f.read()
+        self.assertIn("--firewall-only", hardening_sh, "box-hardening.sh must implement --firewall-only")
+        sync_match = re.search(r"function Sync-HostIpsIfChanged\s*\{(.*?)\n\}", wsl_ps1, re.DOTALL)
+        self.assertIsNotNone(sync_match, "Could not locate Sync-HostIpsIfChanged in scripts/lib/Wsl.ps1")
+        self.assertIn(
+            "--firewall-only",
+            sync_match.group(1),
+            "Sync-HostIpsIfChanged must invoke box-hardening.sh --firewall-only",
+        )
+
     def test_box_context_explain_catalog_matches_box_schema(self):
         import importlib.util
 
