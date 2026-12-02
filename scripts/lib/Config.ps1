@@ -507,7 +507,7 @@ function Assert-BoxConfigValid {
 
     Assert-AllowedProperties -Object $Config -Allowed @(
         '$schema', 'distroName', 'installDir', 'agentUser', 'image',
-        'sharedFolders', 'network', 'docker', 'packages', 'ide', 'secrets', 'resources'
+        'sharedFolders', 'network', 'docker', 'packages', 'ide', 'secrets', 'resources', 'agentContext'
     ) -SectionName 'box.json root'
 
     $distroNameVal = $null
@@ -939,6 +939,24 @@ function Assert-BoxConfigValid {
     if (Read-BoxObjectProperty -Object $packagesObj -Name 'configureVsCodeRemoteWsl' -Value ([ref]$vsCodeBoolVal)) {
         if ($null -ne $vsCodeBoolVal -and $vsCodeBoolVal -isnot [bool]) {
             throw "packages.configureVsCodeRemoteWsl must be a boolean."
+        }
+    }
+
+    # Validate optional 'agentContext' settings
+    $agentCtxObj = $null
+    if ((Read-BoxObjectProperty -Object $Config -Name 'agentContext' -Value ([ref]$agentCtxObj)) -and $null -ne $agentCtxObj) {
+        Assert-AllowedProperties -Object $agentCtxObj -Allowed @('instructionSyncMode', 'includePostureHints') -SectionName 'agentContext'
+        $syncModeVal = $null
+        if ((Read-BoxObjectProperty -Object $agentCtxObj -Name 'instructionSyncMode' -Value ([ref]$syncModeVal)) -and $null -ne $syncModeVal) {
+            if ($syncModeVal -isnot [string] -or $syncModeVal -cnotin @('none', 'skill-only', 'pointer', 'summary')) {
+                throw "agentContext.instructionSyncMode must be one of: 'none', 'skill-only', 'pointer', 'summary'."
+            }
+        }
+        $hintsVal = $null
+        if ((Read-BoxObjectProperty -Object $agentCtxObj -Name 'includePostureHints' -Value ([ref]$hintsVal)) -and $null -ne $hintsVal) {
+            if ($hintsVal -isnot [bool]) {
+                throw "agentContext.includePostureHints must be a boolean."
+            }
         }
     }
 }

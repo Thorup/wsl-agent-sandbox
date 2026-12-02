@@ -340,6 +340,24 @@
           "description": "systemd TasksMax fork-bomb cap for user-<uid>.slice (e.g., 512)."
         }
       }
+    },
+    "agentContext": {
+      "type": "object",
+      "description": "Controls whether and how sandbox context and skills are synced into the agent's home directory without touching workspace-root files.",
+      "additionalProperties": false,
+      "properties": {
+        "instructionSyncMode": {
+          "type": "string",
+          "enum": ["none", "skill-only", "pointer", "summary"],
+          "default": "none",
+          "description": "Sync mode: 'none' (default, zero global .md or skill writes; box-context CLI remains active), 'skill-only' (installs wsl-agent-sandbox skill without touching CLAUDE.md/GEMINI.md/AGENTS.md), 'pointer' (compact marker block + skill), or 'summary' (full marker block + skill)."
+        },
+        "includePostureHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, includes a brief reminder of active high/medium posture findings in generated skill and summary markdown."
+        }
+      }
     }
   }
 }

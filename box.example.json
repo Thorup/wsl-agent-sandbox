@@ -123,5 +123,9 @@
   },
   "ide": {
     "configureRemoteWsl": true
+  },
+  "agentContext": {
+    "instructionSyncMode": "skill-only",
+    "includePostureHints": true
   }
 }

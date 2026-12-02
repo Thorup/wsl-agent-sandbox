@@ -99,5 +99,9 @@
   },
   "ide": {
     "configureRemoteWsl": false
+  },
+  "agentContext": {
+    "instructionSyncMode": "none",
+    "includePostureHints": true
   }
 }
