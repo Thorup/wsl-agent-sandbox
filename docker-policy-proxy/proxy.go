@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -30,20 +31,23 @@ const (
 // PolicyProxy mediates HTTP/1.1 + Upgrade (101 hijack / h2c) requests to an upstream
 // Docker Engine Unix domain socket while enforcing a Policy.
 type PolicyProxy struct {
-	upstreamSocket    string
-	policy            atomic.Pointer[Policy]
-	bindManager       *EphemeralMountManager
-	reverseProxy      *httputil.ReverseProxy
-	upstreamClient    *http.Client
-	logger            *log.Logger
-	ctx               context.Context
-	cancel            context.CancelFunc
-	wakeCh            chan struct{}
-	eventWakeCh       chan struct{}
-	reconcileInterval atomic.Int64
-	startupReconciled atomic.Bool
-	execMu            sync.RWMutex
-	trackedExecs      map[string]time.Time
+	upstreamSocket      string
+	upstreamCandidates  atomic.Pointer[[]string]
+	policy              atomic.Pointer[Policy]
+	bindManager         *EphemeralMountManager
+	reverseProxy        *httputil.ReverseProxy
+	upstreamClient      *http.Client
+	logger              *log.Logger
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wakeCh              chan struct{}
+	eventWakeCh         chan struct{}
+	reconcileInterval   atomic.Int64
+	eventBackoffInitial atomic.Int64
+	eventBackoffMax     atomic.Int64
+	startupReconciled   atomic.Bool
+	execMu              sync.RWMutex
+	trackedExecs        map[string]time.Time
 }
 
 func NewPolicyProxy(upstreamSocket string, initial *Policy, logger *log.Logger) *PolicyProxy {
@@ -70,14 +74,15 @@ func NewPolicyProxyWithMounter(upstreamSocket string, initial *Policy, logger *l
 		trackedExecs:   make(map[string]time.Time),
 	}
 	pp.reconcileInterval.Store(int64(3 * time.Second))
+	pp.eventBackoffInitial.Store(int64(500 * time.Millisecond))
+	pp.eventBackoffMax.Store(int64(15 * time.Second))
 	pp.policy.Store(initial)
 
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			target := resolveUpstreamSocket(pp.upstreamSocket)
-			return d.DialContext(ctx, "unix", target)
+			return pp.dialUpstream(ctx)
 		},
+		IdleConnTimeout:    30 * time.Second,
 		DisableCompression: true,
 	}
 
@@ -86,6 +91,7 @@ func NewPolicyProxyWithMounter(upstreamSocket string, initial *Policy, logger *l
 	rp.Transport = transport
 	rp.FlushInterval = -1 // Critical for streaming Docker logs, events, build output, and hijacks.
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		transport.CloseIdleConnections()
 		pp.logger.Printf("UPSTREAM_ERROR method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 		writeDockerJSONError(w, http.StatusBadGateway, "upstream Docker Desktop socket unreachable: "+err.Error())
 	}
@@ -756,24 +762,53 @@ func (pp *PolicyProxy) reconcileActiveContainers() {
 	pp.bindManager.CleanupAbsent(active)
 }
 
-func (pp *PolicyProxy) watchDestroyEvents() {
+func (pp *PolicyProxy) dialUpstream(ctx context.Context) (net.Conn, error) {
+	var candidates []string
+	if ptr := pp.upstreamCandidates.Load(); ptr != nil && len(*ptr) > 0 {
+		candidates = *ptr
+	} else {
+		candidates = candidateUpstreamSockets(pp.upstreamSocket)
+	}
+	var d net.Dialer
+	if len(candidates) == 1 {
+		return d.DialContext(ctx, "unix", candidates[0])
+	}
+	var lastErr error
+	for _, c := range candidates {
+		st, err := os.Stat(c)
+		if err != nil || (st.Mode()&os.ModeSocket == 0) {
+			continue
+		}
+		conn, err := d.DialContext(ctx, "unix", c)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return d.DialContext(ctx, "unix", candidates[0])
+}
+
+func (pp *PolicyProxy) watchDestroyEvents() bool {
 	eventsURL := "http://docker/events?filters=" + url.QueryEscape(`{"type":["container"],"event":["destroy"]}`)
 	req, err := http.NewRequestWithContext(pp.ctx, http.MethodGet, eventsURL, nil)
 	if err != nil {
-		return
+		return false
 	}
 	resp, err := pp.upstreamClient.Do(req)
 	if err != nil {
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return false
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		if !pp.bindManager.HasTracked() {
-			return
+			return true
 		}
 		var ev struct {
 			Type   string `json:"Type"`
@@ -788,27 +823,60 @@ func (pp *PolicyProxy) watchDestroyEvents() {
 			}
 		}
 	}
+	return true
 }
 
 func (pp *PolicyProxy) eventWatchLoop() {
+	loadBounds := func() (time.Duration, time.Duration) {
+		initD := time.Duration(pp.eventBackoffInitial.Load())
+		if initD <= 0 {
+			initD = 500 * time.Millisecond
+		}
+		maxD := time.Duration(pp.eventBackoffMax.Load())
+		if maxD < initD {
+			maxD = 15 * time.Second
+		}
+		return initD, maxD
+	}
+	initial, maxBackoff := loadBounds()
+	backoff := initial
 	for {
 		if !pp.bindManager.HasTracked() {
+			initial, maxBackoff = loadBounds()
+			backoff = initial
 			select {
 			case <-pp.ctx.Done():
 				return
 			case <-pp.eventWakeCh:
 			}
+			initial, maxBackoff = loadBounds()
+			backoff = initial
 			continue
 		}
-		pp.watchDestroyEvents()
+		connected := pp.watchDestroyEvents()
 		if !pp.bindManager.HasTracked() {
+			backoff = initial
 			continue
 		}
+		if connected {
+			backoff = initial
+		}
+		timer := time.NewTimer(backoff)
 		select {
 		case <-pp.ctx.Done():
+			timer.Stop()
 			return
 		case <-pp.eventWakeCh:
-		case <-time.After(500 * time.Millisecond):
+			timer.Stop()
+			initial, maxBackoff = loadBounds()
+			backoff = initial
+		case <-timer.C:
+			if !connected {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
 		}
 	}
 }
