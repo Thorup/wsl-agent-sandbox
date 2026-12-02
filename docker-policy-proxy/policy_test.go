@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2167,5 +2168,219 @@ func TestImageTenantIsolation(t *testing.T) {
 		if code := doReq(tc.method, tc.path); code != http.StatusOK {
 			t.Fatalf("expected 200 on %s %s, got %d", tc.method, tc.path, code)
 		}
+	}
+}
+
+func TestStartupBindPreservationAndDistroScoping(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "dpp-restart-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+
+	ephRoot := filepath.Join(sockDir, "ephemeral")
+	activeBind := filepath.Join(ephRoot, "bind-2")
+	orphanBind := filepath.Join(ephRoot, "bind-5")
+	for _, d := range []string{activeBind, orphanBind} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	upSock := filepath.Join(sockDir, "up.sock")
+	const distro = "sandbox-a"
+	const daemonRoot = "/run/desktop/mnt/host/wsl/box-binds/sandbox-a/ephemeral"
+
+	var mu sync.Mutex
+	failList := false
+	var seenFilter string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		shouldFail := failList
+		seenFilter = r.URL.Query().Get("filters")
+		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"Id":    "c_active_123456",
+				"Names": []string{"/sandbox-runner"},
+				"Mounts": []map[string]any{
+					{"Source": daemonRoot + "/bind-2", "Destination": "/app"},
+				},
+			},
+		})
+	})
+
+	upLn, err := net.Listen("unix", upSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upSrv := &http.Server{Handler: mux}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	// 1. If Docker upstream fails on startup, EphemeralBindRoot must NOT be blindly wiped.
+	mu.Lock()
+	failList = true
+	mu.Unlock()
+	mounterFail := &mockBindMounter{}
+	ppFail := NewPolicyProxyWithMounter(upSock, &Policy{
+		Enabled:             true,
+		DistroName:          distro,
+		EphemeralBindRoot:   ephRoot,
+		EphemeralDaemonRoot: daemonRoot,
+	}, log.New(io.Discard, "", 0), mounterFail)
+	if ppFail.startupReconciled.Load() {
+		ppFail.Close()
+		t.Fatalf("expected startupReconciled=false when /containers/json returns 500")
+	}
+	ppFail.Close()
+	if _, u := mounterFail.counts(); u != 0 {
+		t.Fatalf("expected no unmounts when /containers/json returns 500, got %d", u)
+	}
+
+	// 2. Normal restart with reachable Docker preserves active bind-2, removes orphan bind-5, and scopes by DistroName.
+	mu.Lock()
+	failList = false
+	seenFilter = ""
+	mu.Unlock()
+	mounter := &mockBindMounter{}
+	pp := NewPolicyProxyWithMounter(upSock, &Policy{
+		Enabled:             true,
+		DistroName:          distro,
+		EphemeralBindRoot:   ephRoot,
+		EphemeralDaemonRoot: daemonRoot,
+	}, log.New(io.Discard, "", 0), mounter)
+	defer pp.Close()
+
+	mu.Lock()
+	gotFilter := seenFilter
+	mu.Unlock()
+	if !strings.Contains(gotFilter, sandboxDistroLabel+"="+distro) {
+		t.Fatalf("expected startup /containers/json query to filter by %s=%s, got %q", sandboxDistroLabel, distro, gotFilter)
+	}
+	if !pp.bindManager.HasTracked() {
+		t.Fatalf("expected active bind-2 container to be re-tracked on startup")
+	}
+	mounter.mu.Lock()
+	unmounted := append([]string(nil), mounter.unmounted...)
+	mounter.mu.Unlock()
+	if len(unmounted) != 1 || unmounted[0] != orphanBind {
+		t.Fatalf("expected only orphan %q to be unmounted on restart, got %v", orphanBind, unmounted)
+	}
+	if next := pp.bindManager.NextMountName(); next != "bind-3" {
+		t.Fatalf("expected NextMountName() after preserved bind-2 to advance to bind-3, got %q", next)
+	}
+}
+
+func TestEventsStreamDoesNotStarvePeriodicReconciliation(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "dpp-recon-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+
+	ephRoot := filepath.Join(sockDir, "ephemeral")
+	activeBind := filepath.Join(ephRoot, "bind-1")
+	if err := os.MkdirAll(activeBind, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	upSock := filepath.Join(sockDir, "up.sock")
+	const daemonRoot = "/run/desktop/mnt/host/wsl/box-binds/test/ephemeral"
+
+	var mu sync.Mutex
+	containerPresent := true
+	eventsConnected := make(chan struct{}, 1)
+	var reconCalls atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		reconCalls.Add(1)
+		mu.Lock()
+		present := containerPresent
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if !present {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"Id":    "c_disappearing_999999",
+				"Names": []string{"/ephemeral-worker"},
+				"Mounts": []map[string]any{
+					{"Source": daemonRoot + "/bind-1", "Destination": "/work"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case eventsConnected <- struct{}{}:
+		default:
+		}
+		// Keep /events open indefinitely without sending any event.
+		<-r.Context().Done()
+	})
+
+	upLn, err := net.Listen("unix", upSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upSrv := &http.Server{Handler: mux}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	mounter := &mockBindMounter{}
+	pp := NewPolicyProxyWithMounter(upSock, &Policy{
+		Enabled:             true,
+		DistroName:          "test",
+		EphemeralBindRoot:   ephRoot,
+		EphemeralDaemonRoot: daemonRoot,
+	}, log.New(io.Discard, "", 0), mounter)
+	defer pp.Close()
+
+	if !pp.bindManager.HasTracked() {
+		t.Fatalf("expected tracked container at startup")
+	}
+
+	// Ensure /events goroutine is actively blocked on the open stream.
+	select {
+	case <-eventsConnected:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for /events watcher to connect")
+	}
+
+	// Speed up reconciliation ticker and remove container without emitting any /events line.
+	pp.reconcileInterval.Store(int64(25 * time.Millisecond))
+	mu.Lock()
+	containerPresent = false
+	mu.Unlock()
+	pp.wakeReconciler()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && pp.bindManager.HasTracked() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pp.bindManager.HasTracked() {
+		t.Fatalf("expected periodic reconciliation to clean disappeared container even while /events stays open (calls=%d)", reconCalls.Load())
+	}
+	mounter.mu.Lock()
+	unmounted := append([]string(nil), mounter.unmounted...)
+	mounter.mu.Unlock()
+	if len(unmounted) != 1 || unmounted[0] != activeBind {
+		t.Fatalf("expected %q to be unmounted after disappearance, got %v", activeBind, unmounted)
 	}
 }

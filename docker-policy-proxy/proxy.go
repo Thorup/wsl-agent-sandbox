@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,29 +30,33 @@ const (
 // PolicyProxy mediates HTTP/1.1 + Upgrade (101 hijack / h2c) requests to an upstream
 // Docker Engine Unix domain socket while enforcing a Policy.
 type PolicyProxy struct {
-	upstreamSocket string
-	policy         atomic.Pointer[Policy]
-	bindManager    *EphemeralMountManager
-	reverseProxy   *httputil.ReverseProxy
-	upstreamClient *http.Client
-	logger         *log.Logger
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wakeCh         chan struct{}
-	execMu         sync.RWMutex
-	trackedExecs   map[string]time.Time
+	upstreamSocket    string
+	policy            atomic.Pointer[Policy]
+	bindManager       *EphemeralMountManager
+	reverseProxy      *httputil.ReverseProxy
+	upstreamClient    *http.Client
+	logger            *log.Logger
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wakeCh            chan struct{}
+	eventWakeCh       chan struct{}
+	reconcileInterval atomic.Int64
+	startupReconciled atomic.Bool
+	execMu            sync.RWMutex
+	trackedExecs      map[string]time.Time
 }
 
 func NewPolicyProxy(upstreamSocket string, initial *Policy, logger *log.Logger) *PolicyProxy {
+	return NewPolicyProxyWithMounter(upstreamSocket, initial, logger, nil)
+}
+
+func NewPolicyProxyWithMounter(upstreamSocket string, initial *Policy, logger *log.Logger, mounter BindMounter) *PolicyProxy {
 	if logger == nil {
 		logger = log.Default()
 	}
-	bm := NewEphemeralMountManager(nil)
+	bm := NewEphemeralMountManager(mounter)
 	if initial != nil {
 		initial.bindManager = bm
-		if initial.EphemeralBindRoot != "" {
-			bm.CleanupStale(initial.EphemeralBindRoot)
-		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	pp := &PolicyProxy{
@@ -60,8 +66,10 @@ func NewPolicyProxy(upstreamSocket string, initial *Policy, logger *log.Logger) 
 		ctx:            ctx,
 		cancel:         cancel,
 		wakeCh:         make(chan struct{}, 1),
+		eventWakeCh:    make(chan struct{}, 1),
 		trackedExecs:   make(map[string]time.Time),
 	}
+	pp.reconcileInterval.Store(int64(3 * time.Second))
 	pp.policy.Store(initial)
 
 	transport := &http.Transport{
@@ -90,7 +98,15 @@ func NewPolicyProxy(upstreamSocket string, initial *Policy, logger *log.Logger) 
 	}
 	if initial != nil {
 		pp.wirePolicyCheckers(initial)
+		if initial.EphemeralBindRoot != "" {
+			pp.reconcileStartupBinds(initial)
+		} else {
+			pp.startupReconciled.Store(true)
+		}
+	} else {
+		pp.startupReconciled.Store(true)
 	}
+	go pp.eventWatchLoop()
 	go pp.reconcileLoop()
 	return pp
 }
@@ -595,15 +611,125 @@ func (pp *PolicyProxy) wakeReconciler() {
 	case pp.wakeCh <- struct{}{}:
 	default:
 	}
+	select {
+	case pp.eventWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func mapMountSourceToEphemeralTarget(mountSource, ephBindRoot, ephDaemonRoot string) (string, bool) {
+	srcSlash := path.Clean(strings.ReplaceAll(strings.TrimSpace(mountSource), `\`, `/`))
+	var matchedRel string
+	found := false
+	for _, root := range []string{ephDaemonRoot, ephBindRoot} {
+		if root == "" {
+			continue
+		}
+		cleanRoot := path.Clean(strings.ReplaceAll(root, `\`, `/`))
+		if cleanRoot == "/" || cleanRoot == "." {
+			continue
+		}
+		prefix := cleanRoot + "/"
+		if strings.HasPrefix(srcSlash, prefix) {
+			matchedRel = strings.TrimPrefix(srcSlash, prefix)
+			found = true
+			break
+		}
+	}
+	if !found || matchedRel == "" || matchedRel == "." || matchedRel == ".." || strings.Contains(matchedRel, "/") {
+		return "", false
+	}
+	return filepath.Clean(filepath.Join(ephBindRoot, matchedRel)), true
+}
+
+func containersListURL(distro string) string {
+	base := "http://docker/containers/json?all=1"
+	if distro == "" {
+		return base
+	}
+	filters, err := json.Marshal(map[string][]string{
+		"label": {sandboxDistroLabel + "=" + distro},
+	})
+	if err != nil {
+		return base
+	}
+	return base + "&filters=" + url.QueryEscape(string(filters))
+}
+
+func (pp *PolicyProxy) reconcileStartupBinds(pol *Policy) {
+	if pol == nil || pol.EphemeralBindRoot == "" {
+		pp.startupReconciled.Store(true)
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(pp.ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, containersListURL(pol.DistroName), nil)
+	if err != nil {
+		pp.logger.Printf("WARNING startup bind reconciliation request error: %v", err)
+		return
+	}
+	resp, err := pp.upstreamClient.Do(req)
+	if err != nil {
+		pp.logger.Printf("WARNING startup bind reconciliation skipped (Docker upstream unreachable): %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		pp.logger.Printf("WARNING startup bind reconciliation skipped (upstream /containers/json status %d)", resp.StatusCode)
+		return
+	}
+	var list []struct {
+		ID     string   `json:"Id"`
+		Names  []string `json:"Names"`
+		Mounts []struct {
+			Source string `json:"Source"`
+		} `json:"Mounts"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&list); err != nil {
+		pp.logger.Printf("WARNING startup bind reconciliation decode error: %v", err)
+		return
+	}
+
+	activeTargets := make(map[string]bool)
+	anyTracked := false
+	for _, c := range list {
+		if c.ID == "" {
+			continue
+		}
+		var cTargets []string
+		for _, m := range c.Mounts {
+			if target, ok := mapMountSourceToEphemeralTarget(m.Source, pol.EphemeralBindRoot, pol.EphemeralDaemonRoot); ok {
+				cTargets = append(cTargets, target)
+				activeTargets[target] = true
+			}
+		}
+		if len(cTargets) > 0 {
+			cName := ""
+			if len(c.Names) > 0 {
+				cName = c.Names[0]
+			}
+			pp.bindManager.Track(c.ID, cName, cTargets)
+			anyTracked = true
+		}
+	}
+	pp.bindManager.CleanupStaleExcept(pol.EphemeralBindRoot, activeTargets)
+	pp.startupReconciled.Store(true)
+	if anyTracked {
+		pp.wakeReconciler()
+	}
 }
 
 func (pp *PolicyProxy) reconcileActiveContainers() {
 	if !pp.bindManager.HasTracked() {
 		return
 	}
+	var distro string
+	if pol := pp.policy.Load(); pol != nil {
+		distro = pol.DistroName
+	}
 	reqCtx, cancel := context.WithTimeout(pp.ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://docker/containers/json?all=1", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, containersListURL(distro), nil)
 	if err != nil {
 		return
 	}
@@ -664,28 +790,62 @@ func (pp *PolicyProxy) watchDestroyEvents() {
 	}
 }
 
-func (pp *PolicyProxy) reconcileLoop() {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+func (pp *PolicyProxy) eventWatchLoop() {
 	for {
 		if !pp.bindManager.HasTracked() {
 			select {
 			case <-pp.ctx.Done():
 				return
-			case <-pp.wakeCh:
+			case <-pp.eventWakeCh:
 			}
 			continue
 		}
 		pp.watchDestroyEvents()
-		pp.reconcileActiveContainers()
 		if !pp.bindManager.HasTracked() {
 			continue
 		}
 		select {
 		case <-pp.ctx.Done():
 			return
+		case <-pp.eventWakeCh:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func (pp *PolicyProxy) reconcileLoop() {
+	interval := time.Duration(pp.reconcileInterval.Load())
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if !pp.startupReconciled.Load() {
+			if pol := pp.policy.Load(); pol != nil && pol.EphemeralBindRoot != "" {
+				pp.reconcileStartupBinds(pol)
+			} else {
+				pp.startupReconciled.Store(true)
+			}
+		}
+		if pp.bindManager.HasTracked() {
+			pp.reconcileActiveContainers()
+		}
+		select {
+		case <-pp.ctx.Done():
+			return
 		case <-pp.wakeCh:
+			cur := time.Duration(pp.reconcileInterval.Load())
+			if cur > 0 && cur != interval {
+				interval = cur
+				ticker.Reset(interval)
+			}
 		case <-ticker.C:
+			cur := time.Duration(pp.reconcileInterval.Load())
+			if cur > 0 && cur != interval {
+				interval = cur
+				ticker.Reset(interval)
+			}
 		}
 	}
 }
