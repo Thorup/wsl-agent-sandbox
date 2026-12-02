@@ -53,20 +53,10 @@ if ! mountpoint -q "${PRIVATE_WSL_MNT}"; then
   fi
 fi
 
-# Keep /etc/resolv.conf working and live-synced after hiding /mnt/wsl.
-# WSL defaults /etc/resolv.conf to a symlink -> /mnt/wsl/resolv.conf which breaks
-# once /mnt/wsl is unmounted; bind-mounting the single file read-only exposes ONLY DNS.
-if [[ -f "${PRIVATE_WSL_MNT}/resolv.conf" ]]; then
-  if [[ -L /etc/resolv.conf ]] || [[ ! -e /etc/resolv.conf ]]; then
-    rm -f /etc/resolv.conf
-    touch /etc/resolv.conf
-    chmod 0644 /etc/resolv.conf
-  fi
-  if ! mountpoint -q /etc/resolv.conf; then
-    mount --bind "${PRIVATE_WSL_MNT}/resolv.conf" /etc/resolv.conf
-    mount -o remount,ro,bind /etc/resolv.conf 2>/dev/null || true
-    log "Bind-mounted live resolv.conf (ro) onto /etc/resolv.conf."
-  fi
+# Unmount any legacy /etc/resolv.conf bind mount so box-hardening can own /etc/resolv.conf as a regular file.
+if mountpoint -q /etc/resolv.conf 2>/dev/null; then
+  mount --make-rprivate /etc/resolv.conf 2>/dev/null || true
+  umount -l /etc/resolv.conf 2>/dev/null || umount /etc/resolv.conf 2>/dev/null || true
 fi
 
 # Unmount WSLg (GUI / shared clipboard / PulseAudio) strictly inside this distro's mount namespace.
@@ -149,6 +139,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 
 policy_file, host_ips_file, docker_policy_file, nft_conf_file, private_wsl_mnt, verify_policy_file = sys.argv[1:7]
 dry_run_nft = os.environ.get("BOX_DRY_RUN_NFT") == "1"
@@ -213,19 +204,95 @@ def is_mountpoint(path):
 bind_mappings = []
 docker_cfg = policy.get("docker", {})
 
+def parse_resolv_nameservers_text(text):
+    """Extract unique valid nameserver IPs from resolv.conf text preserving order."""
+    out = []
+    seen = set()
+    for line in (text or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            addr = parts[1].split("%")[0]
+            try:
+                ip_str = str(ipaddress.ip_address(addr))
+            except ValueError:
+                continue
+            if ip_str not in seen:
+                seen.add(ip_str)
+                out.append(ip_str)
+    return out
+
+def _read_regular_resolv_nameservers(path):
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return parse_resolv_nameservers_text(f.read())
+    except OSError:
+        return []
+
+def build_resolv_conf_content(private_resolv_path, target_resolv_path, has_loopback0=False):
+    """Build static regular /etc/resolv.conf content resilient to host network changes."""
+    private_ns = _read_regular_resolv_nameservers(private_resolv_path)
+    if private_ns:
+        chosen = ["10.255.255.254"] if ("10.255.255.254" in private_ns or has_loopback0) else private_ns
+    else:
+        target_ns = _read_regular_resolv_nameservers(target_resolv_path)
+        if target_ns:
+            chosen = ["10.255.255.254"] if ("10.255.255.254" in target_ns or has_loopback0) else target_ns
+        else:
+            chosen = ["10.255.255.254"]
+    return "# Managed by wsl-agent-sandbox (box-hardening.sh)\n" + "".join(f"nameserver {ip}\n" for ip in chosen)
+
+def sync_resolv_conf(target_path, private_resolv_path, has_loopback0=False, chattr_bin="chattr"):
+    """Ensure target_path (/etc/resolv.conf) is a root-owned 0644 regular file (not symlink/bind)."""
+    desired = build_resolv_conf_content(private_resolv_path, target_path, has_loopback0=has_loopback0)
+    is_regular = os.path.isfile(target_path) and not os.path.islink(target_path)
+    needs_write = True
+    if is_regular:
+        try:
+            st = os.stat(target_path)
+            with open(target_path, "r", encoding="utf-8") as f:
+                existing = f.read()
+            owner_ok = (os.geteuid() != 0) or (st.st_uid == 0 and st.st_gid == 0)
+            if existing == desired and (st.st_mode & 0o777) == 0o644 and owner_ok:
+                needs_write = False
+        except OSError:
+            needs_write = True
+
+    if needs_write:
+        if is_regular and chattr_bin:
+            run([chattr_bin, "-i", target_path], check=False)
+        if os.path.islink(target_path):
+            os.unlink(target_path)
+        parent = os.path.dirname(target_path) or "/etc"
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".resolv-", dir=parent)
+        try:
+            os.fchmod(fd, 0o644)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as wf:
+                wf.write(desired)
+                wf.flush()
+                os.fsync(wf.fileno())
+            os.replace(tmp_path, target_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    if chattr_bin:
+        run([chattr_bin, "+i", target_path], check=False)
+
 def read_resolv_nameservers(path):
     v4, v6 = set(), set()
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("nameserver "):
-                    addr = line.split()[1].split("%")[0]
-                    try:
-                        ip = ipaddress.ip_address(addr)
-                        (v4 if ip.version == 4 else v6).add(str(ip))
-                    except ValueError:
-                        pass
+            for ip_str in parse_resolv_nameservers_text(f.read()):
+                ip = ipaddress.ip_address(ip_str)
+                (v4 if ip.version == 4 else v6).add(ip_str)
     return v4, v6
 
 def read_host_ips(path):
@@ -574,6 +641,12 @@ def sync_mount_errors(mount_errors, path="/run/box-root/mount-errors"):
     os.chmod(path, 0o600)
 
 # --- A. Allowlisted Windows shared folders under /shared/<name> ---
+if not dry_run_nft:
+    sync_resolv_conf(
+        resolv_conf_path,
+        os.path.join(private_wsl_mnt, "resolv.conf"),
+        has_loopback0=os.path.isdir("/sys/class/net/loopback0"),
+    )
 mount_errors = []
 shared_root = "/shared"
 os.makedirs(shared_root, mode=0o755, exist_ok=True)

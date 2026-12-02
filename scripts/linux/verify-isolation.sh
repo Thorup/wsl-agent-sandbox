@@ -180,6 +180,23 @@ fi
 echo ""
 echo "[4/6] Network Isolation & Internet Access"
 
+RESOLV_CONF_FILE="${BOX_RESOLV_CONF:-/etc/resolv.conf}"
+if [[ -L "${RESOLV_CONF_FILE}" ]]; then
+  if [[ -e "${RESOLV_CONF_FILE}" ]]; then
+    fail "${RESOLV_CONF_FILE} is a symlink (expected static regular file; run '.\\box.ps1 apply' and restart distro so generateResolvConf=false takes effect)"
+  else
+    fail "${RESOLV_CONF_FILE} is a dangling symlink (WSL likely overwrote DNS after a network change; run '.\\box.ps1 apply' and restart distro)"
+  fi
+elif [[ ! -e "${RESOLV_CONF_FILE}" ]]; then
+  fail "${RESOLV_CONF_FILE} is missing (DNS resolution unavailable; run '.\\box.ps1 apply')"
+elif [[ ! -f "${RESOLV_CONF_FILE}" ]] || [[ ! -s "${RESOLV_CONF_FILE}" ]]; then
+  fail "${RESOLV_CONF_FILE} is empty or not a regular file (run '.\\box.ps1 apply')"
+elif ! grep -qE '^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+' "${RESOLV_CONF_FILE}" 2>/dev/null; then
+  fail "${RESOLV_CONF_FILE} has no nameserver entries (run '.\\box.ps1 apply')"
+else
+  pass "/etc/resolv.conf is a regular file with valid nameserver configuration"
+fi
+
 is_block_host_and_lan_enabled() {
   local policy_file="${1:-/etc/wsl-agent-sandbox/verify-policy.json}"
   if [[ ! -r "${policy_file}" ]]; then
@@ -331,6 +348,13 @@ if [[ "${EGRESS_MODE}" == "allowlist" ]]; then
     pass "Strict allowlist active (0 allowedDomains configured)"
   fi
 else
+  if ! command -v getent >/dev/null 2>&1; then
+    fail "Required DNS lookup binary 'getent' not found in PATH"
+  elif getent hosts example.com >/dev/null 2>&1; then
+    pass "DNS lookup (getent hosts example.com) succeeded"
+  else
+    fail "DNS lookup (getent hosts example.com) failed (check /etc/resolv.conf and Windows DNS connectivity)"
+  fi
   if curl -fsS --max-time 8 https://example.com >/dev/null 2>&1; then
     pass "Outbound HTTPS internet access works"
   else

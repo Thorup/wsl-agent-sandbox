@@ -3,9 +3,94 @@ set -euo pipefail
 
 POLICY_FILE="/etc/wsl-agent-sandbox/policy.json"
 HOST_IPS_FILE="/etc/wsl-agent-sandbox/host_ips.txt"
+WSL_CONF_FILE="${BOX_WSL_CONF:-/etc/wsl.conf}"
 
 log() {
   echo "[apply-policy] $*"
+}
+
+sync_wsl_conf() {
+  local wsl_conf_file="${1:-${WSL_CONF_FILE}}"
+  python3 - "${wsl_conf_file}" <<'PYEOF'
+import os
+import re
+import sys
+import tempfile
+
+conf_path = sys.argv[1]
+try:
+    with open(conf_path, "r", encoding="utf-8") as f:
+        existing = f.read()
+except OSError:
+    existing = ""
+
+lines = existing.splitlines()
+out = []
+in_network = False
+saw_network = False
+saw_generate = False
+section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+kv_re = re.compile(r"^\s*generateResolvConf\s*=", re.IGNORECASE)
+
+def flush_network():
+    if in_network and not saw_generate:
+        out.append("generateResolvConf = false")
+
+for line in lines:
+    sec_m = section_re.match(line)
+    if sec_m:
+        if in_network:
+            flush_network()
+            in_network = False
+        sec_name = sec_m.group(1).strip().lower()
+        if sec_name == "network":
+            saw_network = True
+            in_network = True
+        elif sec_name == "user" and not saw_network:
+            out.extend(["[network]", "generateResolvConf = false", ""])
+            saw_network = True
+            saw_generate = True
+        out.append(line)
+        continue
+
+    if in_network and kv_re.match(line):
+        if not saw_generate:
+            out.append("generateResolvConf = false")
+            saw_generate = True
+        continue
+    out.append(line)
+
+if in_network:
+    flush_network()
+elif not saw_network:
+    if out and out[-1].strip() != "":
+        out.append("")
+    out.extend(["[network]", "generateResolvConf = false"])
+
+desired = "\n".join(out) + "\n"
+if desired != existing or os.path.islink(conf_path):
+    parent = os.path.dirname(conf_path) or "/etc"
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    if os.path.islink(conf_path):
+        os.unlink(conf_path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".wslconf-", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as wf:
+            wf.write(desired)
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(tmp_path, conf_path)
+        print(f"[apply-policy] Updated {conf_path} ([network] generateResolvConf = false).")
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+PYEOF
 }
 
 render_agent_env() {
@@ -291,6 +376,9 @@ main() {
     fi
   }
   trap restore_maintenance_egress EXIT
+
+  log "Ensuring /etc/wsl.conf disables WSL resolv.conf regeneration..."
+  sync_wsl_conf "${WSL_CONF_FILE}"
 
   log "Applying mounts, Docker bind mirrors, docker-policy.json, and host/LAN nftables (maintenance egress open)..."
   maintenance_egress_active=1

@@ -419,6 +419,23 @@ class TestRepoContracts(unittest.TestCase):
                 f"{fn_name} must surface /run/box-root/mount-errors",
             )
 
+        # Static /etc/resolv.conf + generateResolvConf=false resilience contracts (#240)
+        self.assertRegex(
+            provision_sh,
+            r"\[network\]\s*\n\s*generateResolvConf\s*=\s*false",
+            "provision.sh must disable WSL resolv.conf regeneration in /etc/wsl.conf",
+        )
+        self.assertNotRegex(
+            hardening_sh,
+            r"mount\s+--bind[^\n]*resolv\.conf",
+            "box-hardening.sh must not bind-mount /etc/resolv.conf",
+        )
+        apply_match = re.search(r"function Invoke-Apply\s*\{(.*?)\n\}", box_ps1, re.DOTALL)
+        self.assertIsNotNone(apply_match, "Could not locate Invoke-Apply in box.ps1")
+        apply_body = apply_match.group(1)
+        self.assertIn("/etc/wsl.conf", apply_body, "Invoke-Apply must detect /etc/wsl.conf updates")
+        self.assertIn("--terminate", apply_body, "Invoke-Apply must restart distro when /etc/wsl.conf changes")
+
 
 if __name__ == "__main__":
     unittest.main()
