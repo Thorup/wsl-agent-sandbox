@@ -535,7 +535,300 @@ if __name__ == "__main__":
     sys.exit(main())
 """
 
-BOX_CONTEXT_SCRIPT = """#!/usr/bin/env python3
+EXPLAIN_CATALOG = {
+    "network": {
+        "title": "Network Isolation & Outbound Egress",
+        "schemaSection": "network",
+        "schemaKeys": ["blockHostAndLan", "allowedHostPorts", "blockedCidrs", "logDrops", "egressMode", "allowedDomains"],
+        "summaryKey": "network",
+        "symptoms": [
+            "403 Forbidden from egress-proxy (127.0.0.1:3128) when accessing unallowed external domains in allowlist mode",
+            "Connection timed out / nftables drop when connecting to Windows host services or RFC1918/LAN/Tailscale IPs",
+            "Direct DNS (UDP/TCP 53), raw UDP, or ICMP failing when egressMode='allowlist' forces HTTP/HTTPS proxy use",
+        ],
+        "settings": [
+            {
+                "setting": "network.allowedDomains",
+                "summary": "Allow additional HTTPS/HTTP domains or presets (e.g. 'apt', 'pypi', 'npm', 'github') when egressMode='allowlist'.",
+                "safestAlternative": "Add only the exact required hostname or official toolchain preset instead of switching egressMode to 'open'.",
+                "configExample": '{"network": {"egressMode": "allowlist", "allowedDomains": ["github", "pypi", "api.example.com"]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Any allowlisted domain can be used as an outbound HTTP/HTTPS exfiltration channel for workspace data.",
+                    "Wildcard subdomains (*.example.com) expand trust to all subdomains under that domain.",
+                ],
+                "lockdownSteps": "Remove temporary entries from network.allowedDomains in box.local.json and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "network.allowedHostPorts",
+                "summary": "Allow agent processes to reach specific TCP/UDP ports on the Windows host (e.g. local Ollama or database).",
+                "safestAlternative": "Expose only the specific loopback/host port needed with allowedHostPorts rather than setting blockHostAndLan=false.",
+                "configExample": '{"network": {"allowedHostPorts": [{"port": 11434, "protocol": "tcp", "comment": "Ollama"}]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Any process inside the sandbox can connect to and interact with the exposed Windows host service.",
+                    "Unauthenticated local host services (databases, local APIs, LLM servers) become reachable from inside WSL.",
+                ],
+                "lockdownSteps": "Remove unused entries from network.allowedHostPorts in box.local.json and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "network.egressMode",
+                "summary": "Controls outbound internet access ('open' allows direct internet; 'allowlist' enforces HTTP/HTTPS proxy allowlist).",
+                "safestAlternative": "Keep egressMode='allowlist' with targeted network.allowedDomains entries.",
+                "configExample": '{"network": {"egressMode": "open"}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Setting egressMode='open' permits arbitrary outbound internet connections over any TCP/UDP port and protocol.",
+                    "Greatly increases risk of silent data exfiltration or downloading unvetted payloads.",
+                ],
+                "lockdownSteps": "Set network.egressMode back to 'allowlist' with minimal allowedDomains in box.local.json and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "network.blockHostAndLan",
+                "summary": "Blocks outbound connections from the agent UID to Windows host IPs and RFC1918/link-local/CGNAT LAN ranges.",
+                "safestAlternative": "Use network.allowedHostPorts for specific Windows host ports instead of disabling blockHostAndLan.",
+                "configExample": '{"network": {"blockHostAndLan": false}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Exposes all Windows host listening services, local LAN devices, routers, and Tailscale/CGNAT peers to the sandbox.",
+                    "Enables lateral movement and local network scanning from compromised dependencies or prompts.",
+                ],
+                "lockdownSteps": "Restore network.blockHostAndLan=true in box.local.json and run .\\box.ps1 apply.",
+            },
+        ],
+    },
+    "docker": {
+        "title": "Docker Policy Proxy & Container Isolation",
+        "schemaSection": "docker",
+        "schemaKeys": [
+            "enabled",
+            "allowBindPrefixes",
+            "allowBuildKit",
+            "allowCapAdd",
+            "denyEndpoints",
+            "allowPortBindings",
+            "forceLoopbackPortBindings",
+            "allowedPublishedPorts",
+            "forceInternalNetwork",
+            "defaultLimits",
+            "maxLimits",
+            "allowedRegistries",
+        ],
+        "summaryKey": "docker",
+        "symptoms": [
+            "docker-policy-proxy 403 Forbidden on bind mounts outside allowBindPrefixes, --privileged, --network=host, or cap-add",
+            "403 Forbidden on /grpc, /session, or POST /build?version=2 when BuildKit is disabled or forceInternalNetwork/allowedRegistries is active",
+            "403 Forbidden on /images/get, DELETE /images/*, or POST /images/prune under per-distro tenant isolation",
+            "403 Forbidden when tmpfs size exceeds maxLimits.memoryBytes or image registry is not in allowedRegistries",
+        ],
+        "settings": [
+            {
+                "setting": "docker.allowBindPrefixes",
+                "summary": "Controls which Linux directories inside WSL can be bind-mounted into containers.",
+                "safestAlternative": "Work inside /home/<agent> (allowed by default) or mark a specific read-only sharedFolder with allowDockerBind=true.",
+                "configExample": '{"docker": {"allowBindPrefixes": ["/home/agent"]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Broadening bind prefixes exposes additional WSL or shared host paths into Docker containers.",
+                    "Never add system directories (/etc, /var/run) or Windows drive roots.",
+                ],
+                "lockdownSteps": "Reset docker.allowBindPrefixes to ['/home/agent'] (or [] if unneeded) and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "docker.forceInternalNetwork",
+                "summary": "Forces containers onto isolated/internal Docker networks so containers cannot reach host.docker.internal or external internet.",
+                "safestAlternative": "Keep forceInternalNetwork=true and run multi-container builds or tests with --network=none where possible.",
+                "configExample": '{"docker": {"forceInternalNetwork": false}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "When forceInternalNetwork=false, containers on Docker Desktop's default bridge can reach host.docker.internal and Windows host/LAN ports, bypassing WSL nftables.",
+                    "Also re-enables BuildKit unless allowBuildKit=false or allowedRegistries is set.",
+                ],
+                "lockdownSteps": "Set docker.forceInternalNetwork=true in box.local.json and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "docker.allowedRegistries",
+                "summary": "Restricts image pulls, container images, and legacy Dockerfile FROM bases to an explicit registry allowlist.",
+                "safestAlternative": "Add only trusted registries (e.g. 'docker.io', 'ghcr.io') instead of clearing allowedRegistries.",
+                "configExample": '{"docker": {"allowedRegistries": ["docker.io", "ghcr.io"]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Clearing allowedRegistries permits pulling arbitrary third-party or attacker-controlled container images.",
+                ],
+                "lockdownSteps": "Restore docker.allowedRegistries in box.local.json and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "docker.allowBuildKit",
+                "summary": "Enables BuildKit (/grpc, /session, /build?version=2) when network/registry restrictions are not active.",
+                "safestAlternative": "Use legacy docker build without BuildKit when forceInternalNetwork or allowedRegistries is active.",
+                "configExample": '{"docker": {"allowBuildKit": true}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "BuildKit gRPC/session streams bypass legacy Dockerfile/context inspection and are auto-disabled whenever forceInternalNetwork or allowedRegistries is enabled.",
+                ],
+                "lockdownSteps": "Set docker.allowBuildKit=false (or enable forceInternalNetwork/allowedRegistries) and run .\\box.ps1 apply.",
+            },
+            {
+                "setting": "docker.allowCapAdd",
+                "summary": "Allowlists specific Linux capabilities that containers may add via --cap-add (dangerous caps remain blocked).",
+                "safestAlternative": "Avoid extra capabilities entirely; run rootless/unprivileged workloads inside containers.",
+                "configExample": '{"docker": {"allowCapAdd": ["NET_BIND_SERVICE"]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Extra Linux capabilities increase container privilege and potential kernel/container-escape attack surface.",
+                ],
+                "lockdownSteps": "Clear docker.allowCapAdd to [] in box.local.json and run .\\box.ps1 apply.",
+            },
+        ],
+    },
+    "shared-folders": {
+        "title": "Windows Host Shared Folders",
+        "schemaSection": "sharedFolders",
+        "schemaKeys": ["name", "windowsPath", "mode", "allowDockerBind"],
+        "summaryKey": "sharedFolders",
+        "symptoms": [
+            "Read-only file system errors when attempting to modify files under /shared/<name>",
+            "docker-policy-proxy 403 Forbidden when bind-mounting /shared/<name> without allowDockerBind=true",
+            "Needed Windows project directory is absent under /shared/",
+        ],
+        "settings": [
+            {
+                "setting": "sharedFolders",
+                "summary": "Selectively mounts specific Windows folders into /shared/<name> (default is empty deny-all).",
+                "safestAlternative": "Use git bundles via push-repo / pull-diff (zero host filesystem exposure), or mount a narrow project subfolder with mode='ro' and allowDockerBind=false.",
+                "configExample": '{"sharedFolders": [{"name": "repo", "windowsPath": "C:\\\\Projects\\\\my-app", "mode": "ro", "allowDockerBind": false}]}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "mode='rw' lets sandboxed agents or scripts modify, delete, or corrupt files directly on the Windows host.",
+                    "allowDockerBind=true additionally exposes the shared folder to Docker containers.",
+                    "Sharing broad directories (such as user profile or C:\\) exposes unrelated host secrets and personal files.",
+                ],
+                "lockdownSteps": "Switch mode back to 'ro', set allowDockerBind=false, or remove unused entries from sharedFolders and run .\\box.ps1 apply.",
+            },
+        ],
+    },
+    "secrets": {
+        "title": "Managed Credentials, Proxies & Secret Lifecycle",
+        "schemaSection": "secrets",
+        "schemaKeys": ["manifestPath"],
+        "summaryKey": "seededServices",
+        "symptoms": [
+            "Missing cloud/git/API CLI credentials inside WSL (401/403 or unauthenticated CLI error)",
+            "credential-proxy 403/502 when calling Jira/GitHub/Claude/Gemini proxyInject routes to blocked private/HTTP upstreams",
+            "Expired temporary credentials cleared automatically by box-ttl-sweep / systemd TTL timers",
+        ],
+        "settings": [
+            {
+                "setting": "secrets.json (proxyInject, agent-proxy, -Ttl)",
+                "summary": "Seeds credentials over stdin from Windows (supports dpapi://, op://, bw://, azkv://, awssm://, gcpsm:// vaults).",
+                "safestAlternative": "Always prefer proxyInject=true (credential-proxy), git/ssh mode='agent-proxy', and finite -Ttl (e.g. 2h) so raw tokens/keys never sit in ~/.config or ~/.ssh.",
+                "configExample": '".\\\\box.ps1 seed-secrets -Service github,aws -Ttl 2h"',
+                "windowsCommand": ".\\box.ps1 seed-secrets -Ttl 2h",
+                "inherentRisks": [
+                    "Disabling proxyInject or agent-proxy writes plaintext tokens or private keys into agent-readable files inside WSL.",
+                    "Omitting -Ttl leaves credentials active indefinitely across reboots until manually revoked.",
+                ],
+                "lockdownSteps": "Revoke unused credentials immediately from Windows via .\\box.ps1 clear-secrets -Service <name> (or .\\box.ps1 clear-secrets).",
+            },
+        ],
+    },
+    "tools": {
+        "title": "Opt-In Toolchains & Packages",
+        "schemaSection": "packages",
+        "schemaKeys": [
+            "apt",
+            "installDockerCli",
+            "installUv",
+            "installNodeLts",
+            "installPnpm",
+            "installGeminiCli",
+            "installClaudeCode",
+            "installKubectl",
+            "installAwsCli",
+            "installGcloudCli",
+            "installAzureCli",
+            "installAzureDevopsCli",
+            "installGithubCli",
+            "installJiraCli",
+            "installUpctl",
+            "installDotnetSdk",
+            "installRust",
+            "installCodexCli",
+            "installOpenCode",
+            "installAider",
+            "installHelm",
+            "installOpenTofu",
+            "installTerraform",
+            "installPlaywrightChromium",
+            "installPlaywrightFirefox",
+        ],
+        "summaryKey": "packages",
+        "symptoms": [
+            "command not found for opt-in tools (cargo, dotnet, kubectl, aws, gcloud, az, gh, tofu, terraform, helm, playwright)",
+        ],
+        "settings": [
+            {
+                "setting": "packages.install* / packages.apt",
+                "summary": "Installs signed/checksum-verified toolchains and APT packages during provisioning or .\\box.ps1 apply.",
+                "safestAlternative": "Install lightweight language tools in user-space inside /home/<agent> (uv tool install, pip --user, npm install -g) when egress permits.",
+                "configExample": '{"packages": {"installRust": true, "apt": ["graphviz"]}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Each extra root-installed package/toolchain increases binary footprint and supply-chain exposure inside the sandbox.",
+                ],
+                "lockdownSteps": "Set unused packages.install* flags back to false or remove extra apt packages in box.local.json and run .\\box.ps1 apply.",
+            },
+        ],
+    },
+    "resources": {
+        "title": "Systemd Slice & Container Resource Quotas",
+        "schemaSection": "resources",
+        "schemaKeys": ["memoryMax", "cpuQuota", "tasksMax"],
+        "summaryKey": "resources",
+        "symptoms": [
+            "Process killed (OOM / SIGKILL) or fork failure (EAGAIN) under user-<uid>.slice or container maxLimits",
+        ],
+        "settings": [
+            {
+                "setting": "resources.memoryMax / cpuQuota / tasksMax",
+                "summary": "Caps total RAM, CPU share, and PIDs/tasks for the non-root agent systemd slice (and docker.maxLimits caps containers).",
+                "safestAlternative": "Optimize build parallelism (e.g. -j2) instead of removing resource limits.",
+                "configExample": '{"resources": {"memoryMax": "8G", "cpuQuota": "200%", "tasksMax": 512}}',
+                "windowsCommand": ".\\box.ps1 apply",
+                "inherentRisks": [
+                    "Removing or raising resource caps allows runaway builds, memory leaks, or fork bombs to starve the Windows host and WSL2 VM.",
+                ],
+                "lockdownSteps": "Keep finite resources.memoryMax, cpuQuota, tasksMax, and docker.maxLimits configured in box.local.json.",
+            },
+        ],
+    },
+    "wsl-isolation": {
+        "title": "Non-Root Privilege, /mnt/c & Windows Interop Isolation",
+        "schemaSection": "agentUser",
+        "schemaKeys": ["name", "uid", "gid"],
+        "summaryKey": "agentUser",
+        "symptoms": [
+            "sudo: command not found or permission denied writing /etc or /usr",
+            "/mnt/c is missing/empty or Windows .exe binaries cannot be executed from WSL",
+        ],
+        "settings": [
+            {
+                "setting": "Core containment invariants (non-configurable)",
+                "summary": "The agent runs unprivileged with no sudo, disabled /mnt/c automount, and disabled Windows .exe binfmt interop.",
+                "safestAlternative": "Install dependencies in user-space under /home/<agent>; use .\\box.ps1 root-shell from Windows for admin tasks, sharedFolders/push-repo for files, and allowedHostPorts for Windows services.",
+                "configExample": '".\\\\box.ps1 root-shell"',
+                "windowsCommand": ".\\box.ps1 root-shell",
+                "inherentRisks": [
+                    "Granting sudo, /mnt/c, or Windows interop would defeat the core sandbox privilege boundary and give sandboxed code direct host control.",
+                ],
+                "lockdownSteps": "Enforced automatically on every boot and verified by .\\box.ps1 verify.",
+            },
+        ],
+    },
+}
+
+
+BOX_CONTEXT_SCRIPT = r"""#!/usr/bin/env python3
 import json
 import os
 import sys
@@ -544,10 +837,99 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".config", "wsl-agent-sandbox")
 SUMMARY_JSON = os.path.join(STATE_DIR, "context-summary.json")
 CONTEXT_MD = os.path.join(STATE_DIR, "SANDBOX_CONTEXT.md")
+EXPLAIN_CATALOG = json.loads(r'''__EXPLAIN_CATALOG_JSON__''')
+
+
+def load_summary():
+    if os.path.isfile(SUMMARY_JSON):
+        try:
+            with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def render_explain_topic_md(topic, entry, live_state):
+    lines = [
+        f"# Sandbox Guide: {entry['title']} (`{topic}`)",
+        "",
+        f"- **Schema Section**: `{entry['schemaSection']}`",
+        f"- **Relevant Keys**: {', '.join(f'`{k}`' for k in entry['schemaKeys'])}",
+        "",
+        "## Live State",
+    ]
+    if live_state is not None:
+        lines.append("```json")
+        lines.append(json.dumps(live_state, indent=2))
+        lines.append("```")
+    else:
+        lines.append("- `(context-summary.json not initialized yet)`")
+
+    lines.extend(["", "## Common Symptoms"])
+    for sym in entry.get("symptoms") or []:
+        lines.append(f"- {sym}")
+
+    lines.extend(["", "## Settings, Least-Privilege Alternatives & Risks"])
+    for st in entry.get("settings") or []:
+        lines.append(f"### `{st['setting']}`")
+        lines.append(f"- **Purpose**: {st['summary']}")
+        lines.append(f"- **Safest Alternative First**: {st['safestAlternative']}")
+        lines.append(f"- **Windows Host Config (`box.local.json` / CLI)**: `{st['configExample']}`")
+        lines.append(f"- **Apply Command (Windows)**: `{st['windowsCommand']}`")
+        lines.append("- **Inherent Security Risks**:")
+        for r in st.get("inherentRisks") or []:
+            lines.append(f"  - {r}")
+        lines.append(f"- **Lockdown / Revert**: {st['lockdownSteps']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def handle_explain(args, as_json):
+    topics = sorted(EXPLAIN_CATALOG.keys())
+    if "--list" in args or not args:
+        payload = {
+            "topics": [
+                {"topic": t, "title": EXPLAIN_CATALOG[t]["title"], "schemaSection": EXPLAIN_CATALOG[t]["schemaSection"]}
+                for t in topics
+            ]
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("# Available `box-context --explain` Topics\n")
+            for item in payload["topics"]:
+                print(f"- `{item['topic']}`: {item['title']} (schema: `{item['schemaSection']}`)")
+        return 0
+
+    topic = args[0].strip().lower()
+    if topic not in EXPLAIN_CATALOG:
+        sys.stderr.write(f"Unknown --explain topic: {topic!r}. Available topics: {', '.join(topics)}\n")
+        return 2
+
+    entry = EXPLAIN_CATALOG[topic]
+    summary = load_summary()
+    live_state = summary.get(entry.get("summaryKey")) if summary else None
+    if as_json:
+        print(json.dumps({"topic": topic, "liveState": live_state, **entry}, indent=2))
+    else:
+        sys.stdout.write(render_explain_topic_md(topic, entry, live_state))
+    return 0
 
 
 def main():
-    if "--json" in sys.argv[1:]:
+    argv = sys.argv[1:]
+    as_json = "--json" in argv
+    clean_args = [a for a in argv if a != "--json"]
+
+    if "--explain" in clean_args:
+        idx = clean_args.index("--explain")
+        explain_args = clean_args[idx + 1:]
+        return handle_explain(explain_args, as_json)
+
+    if as_json:
         if os.path.isfile(SUMMARY_JSON):
             with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
                 sys.stdout.write(f.read())
@@ -565,6 +947,13 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 """
+
+
+def render_box_context_script():
+    catalog_json = json.dumps(EXPLAIN_CATALOG, indent=2)
+    if "'''" in catalog_json:
+        raise ValueError("EXPLAIN_CATALOG JSON cannot contain triple single quotes")
+    return BOX_CONTEXT_SCRIPT.replace("__EXPLAIN_CATALOG_JSON__", catalog_json)
 
 
 def build_context_summary(policy, seeded_state):
@@ -1217,7 +1606,7 @@ def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin", stat
             ("use-gcloud", USE_GCLOUD_SCRIPT),
             ("use-aws", USE_AWS_SCRIPT),
             ("use-github", USE_GITHUB_SCRIPT),
-            ("box-context", BOX_CONTEXT_SCRIPT),
+            ("box-context", render_box_context_script()),
         ):
             bpath = os.path.join(bin_dir, bname)
             write_owned_file(bpath, bcontent, root_uid, root_gid, mode=0o755, dir_mode=0o755)

@@ -468,6 +468,32 @@ class TestRepoContracts(unittest.TestCase):
         self.assertIn("/etc/wsl.conf", apply_body, "Invoke-Apply must detect /etc/wsl.conf updates")
         self.assertIn("--terminate", apply_body, "Invoke-Apply must restart distro when /etc/wsl.conf changes")
 
+    def test_box_context_explain_catalog_matches_box_schema(self):
+        import importlib.util
+
+        with open(os.path.join(REPO_ROOT, "box.schema.json"), encoding="utf-8") as f:
+            schema = json.load(f)
+        schema_props = schema["properties"]
+
+        spec = importlib.util.spec_from_file_location(
+            "box_sync_context",
+            os.path.join(REPO_ROOT, "scripts", "linux", "box-sync-context.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for topic, entry in mod.EXPLAIN_CATALOG.items():
+            sec = entry["schemaSection"]
+            self.assertIn(sec, schema_props, f"Explain topic {topic!r} references unknown schemaSection {sec!r}")
+            sec_schema = schema_props[sec]
+            sec_keys = set((sec_schema.get("properties") or sec_schema.get("items", {}).get("properties") or {}).keys())
+            for key in entry["schemaKeys"]:
+                self.assertIn(key, sec_keys, f"Explain topic {topic!r} references unknown schemaKey {sec}.{key}")
+            self.assertTrue(entry.get("settings"), f"Explain topic {topic!r} must define at least one setting entry")
+            for st in entry["settings"]:
+                self.assertTrue(st.get("inherentRisks"), f"Explain setting {st.get('setting')} missing inherentRisks")
+                self.assertTrue(st.get("lockdownSteps"), f"Explain setting {st.get('setting')} missing lockdownSteps")
+
 
 if __name__ == "__main__":
     unittest.main()
