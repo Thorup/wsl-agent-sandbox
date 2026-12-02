@@ -18,9 +18,11 @@ import argparse
 import base64
 import configparser
 import datetime
+import errno
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -88,55 +90,223 @@ def redact(text):
         out = out.replace(s, "[REDACTED]")
     return out
 
-def ensure_agent_dir(path, mode=0o700):
-    rel = os.path.relpath(path, AGENT_HOME)
-    if rel.startswith(".."):
-        raise ValueError(f"Refusing to create directory outside {AGENT_HOME}: {path}")
-    cur = AGENT_HOME
-    if rel != ".":
-        parts = rel.split(os.sep)
-        for i, part in enumerate(parts):
-            cur = os.path.join(cur, part)
-            if not os.path.exists(cur):
-                dir_mode = mode if i == len(parts) - 1 else 0o755
-                os.mkdir(cur, dir_mode)
-                os.chown(cur, AGENT_UID, AGENT_GID)
-            elif i == len(parts) - 1:
-                os.chown(cur, AGENT_UID, AGENT_GID)
-                os.chmod(cur, mode)
+def _split_agent_rel_parts(path):
+    """Return normalized relative path components under AGENT_HOME, rejecting escapes."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError(f"Invalid path under {AGENT_HOME}: {path!r}")
+    norm_home = posixpath.normpath(AGENT_HOME)
+    norm_path = posixpath.normpath(path)
+    if norm_path != norm_home and not norm_path.startswith(norm_home + "/"):
+        raise ValueError(f"Refusing path outside {AGENT_HOME}: {path}")
+    rel = posixpath.relpath(norm_path, norm_home)
+    if rel == ".":
+        return []
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Refusing traversal outside {AGENT_HOME}: {path}")
+    return parts
 
-def write_agent_file(path, data, mode=0o600, dir_mode=0o700):
-    if isinstance(data, str):
-        raw = data.encode("utf-8")
-    else:
-        raw = data
-    parent = os.path.dirname(path)
-    ensure_agent_dir(parent, mode=dir_mode)
-    # Verify realpath of parent stays inside AGENT_HOME (anti-symlink-escape)
-    real_home = os.path.realpath(AGENT_HOME)
-    real_parent = os.path.realpath(parent)
-    if real_parent != real_home and not real_parent.startswith(real_home + os.sep):
-        raise ValueError(f"Refusing to write outside {AGENT_HOME}: {path}")
-
-    fd, tmp_path = tempfile.mkstemp(prefix=".box-secret-", dir=real_parent)
+def _is_under_agent_home(path):
     try:
-        os.fchmod(fd, mode)
-        os.fchown(fd, AGENT_UID, AGENT_GID)
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        os.chown(path, AGENT_UID, AGENT_GID)
-        os.chmod(path, mode)
+        _split_agent_rel_parts(path)
+        return True
+    except ValueError:
+        return False
+
+def open_agent_dir_fd(path, create=False, mode=0o700, intermediate_mode=0o755):
+    """Open a directory under AGENT_HOME via O_NOFOLLOW | O_DIRECTORY dirfd traversal."""
+    parts = _split_agent_rel_parts(path)
+    dir_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    try:
+        cur_fd = os.open(posixpath.normpath(AGENT_HOME), dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlink or non-directory AGENT_HOME: {AGENT_HOME}") from exc
+        raise
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise ValueError(f"AGENT_HOME is not a directory: {AGENT_HOME}")
+        for i, part in enumerate(parts):
+            is_last = (i == len(parts) - 1)
+            d_mode = mode if is_last else intermediate_mode
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, d_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"Refusing symlink or non-directory '{part}' in {path}") from exc
+                    raise
+                os.fchown(next_fd, AGENT_UID, AGENT_GID)
+                os.fchmod(next_fd, d_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"Refusing symlink or non-directory '{part}' in {path}") from exc
+                raise
+            else:
+                if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                    os.close(next_fd)
+                    raise ValueError(f"Refusing non-directory '{part}' in {path}")
+                if create and is_last:
+                    os.fchown(next_fd, AGENT_UID, AGENT_GID)
+                    os.fchmod(next_fd, mode)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
     except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        os.close(cur_fd)
         raise
 
+def ensure_agent_dir(path, mode=0o700):
+    fd = open_agent_dir_fd(path, create=True, mode=mode)
+    os.close(fd)
+
+def write_agent_file(path, data, mode=0o600, dir_mode=0o700):
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    parts = _split_agent_rel_parts(path)
+    if not parts:
+        raise ValueError(f"Refusing to overwrite {AGENT_HOME} as a file: {path}")
+    parent = posixpath.dirname(posixpath.normpath(path))
+    leaf = parts[-1]
+    parent_fd = open_agent_dir_fd(parent, create=True, mode=dir_mode)
+    fd = None
+    tmp_name = None
+    try:
+        try:
+            st = os.lstat(leaf, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Refusing symlink or directory at {path}")
+        except FileNotFoundError:
+            pass
+
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for attempt in range(16):
+            candidate = f".box-secret-{os.getpid()}-{attempt}-{int(time.time() * 1000000)}.tmp"
+            try:
+                fd = os.open(candidate, open_flags, mode, dir_fd=parent_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None:
+            raise RuntimeError(f"Failed creating unique temp file under {parent}")
+
+        try:
+            os.fchmod(fd, mode)
+            os.fchown(fd, AGENT_UID, AGENT_GID)
+            with os.fdopen(fd, "wb") as f:
+                fd = None
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+    finally:
+        os.close(parent_fd)
+
+def read_agent_file_nofollow(path, max_bytes=1048576):
+    """Read a UTF-8 regular file under AGENT_HOME via O_NOFOLLOW | O_DIRECTORY dirfd traversal."""
+    parts = _split_agent_rel_parts(path)
+    if not parts:
+        raise ValueError(f"Refusing to read {AGENT_HOME} as a file: {path}")
+    parent = posixpath.dirname(posixpath.normpath(path))
+    leaf = parts[-1]
+    try:
+        parent_fd = open_agent_dir_fd(parent, create=False)
+    except FileNotFoundError:
+        return None
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        try:
+            fd = os.open(leaf, open_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink while reading {path}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular file while reading {path}")
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = None
+                content = f.read(max_bytes + 1)
+                if len(content) > max_bytes:
+                    raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+                return content
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(parent_fd)
+
+def listdir_agent_dir_nofollow(path):
+    """List filenames in a directory under AGENT_HOME strictly via pinned dirfd."""
+    dir_fd = open_agent_dir_fd(path, create=False)
+    try:
+        return os.listdir(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+def remove_agent_empty_dir_quiet(path):
+    """Remove an empty directory under AGENT_HOME using O_NOFOLLOW | O_DIRECTORY dirfd."""
+    parts = _split_agent_rel_parts(path)
+    if not parts:
+        return
+    parent = posixpath.dirname(posixpath.normpath(path))
+    leaf = parts[-1]
+    try:
+        parent_fd = open_agent_dir_fd(parent, create=False)
+    except (FileNotFoundError, ValueError, OSError):
+        return
+    try:
+        os.rmdir(leaf, dir_fd=parent_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(parent_fd)
+
 def remove_file_quiet(path):
+    if _is_under_agent_home(path):
+        parts = _split_agent_rel_parts(path)
+        if not parts:
+            return
+        parent = posixpath.dirname(posixpath.normpath(path))
+        leaf = parts[-1]
+        try:
+            parent_fd = open_agent_dir_fd(parent, create=False)
+        except (FileNotFoundError, ValueError, OSError):
+            return
+        try:
+            os.unlink(leaf, dir_fd=parent_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(parent_fd)
+        return
     try:
         if os.path.lexists(path):
             os.unlink(path)
@@ -192,10 +362,10 @@ def run_as_agent(cmd, input_text=None, extra_env=None, check=True):
     return res
 
 def load_state():
-    if os.path.isfile(STATE_FILE):
+    raw = read_agent_file_nofollow(STATE_FILE)
+    if raw is not None:
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = json.loads(raw)
             if isinstance(data, dict) and isinstance(data.get("services"), dict):
                 return data
         except Exception:
@@ -226,19 +396,20 @@ def write_service_env(service_name, env_dict):
     return keys
 
 def rebuild_secrets_env():
-    if not os.path.isdir(ENV_D_DIR):
+    try:
+        frags = sorted(f for f in listdir_agent_dir_nofollow(ENV_D_DIR) if f.endswith(".env"))
+    except FileNotFoundError:
         remove_file_quiet(SECRETS_ENV_FILE)
         return
-    frags = sorted(f for f in os.listdir(ENV_D_DIR) if f.endswith(".env"))
     if not frags:
         remove_file_quiet(SECRETS_ENV_FILE)
         return
     parts = ["# Auto-generated by box.ps1 seed-secrets — DO NOT COMMIT"]
     for name in frags:
         path = os.path.join(ENV_D_DIR, name)
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as f:
-                parts.append(f.read().rstrip())
+        raw = read_agent_file_nofollow(path)
+        if raw is not None:
+            parts.append(raw.rstrip())
     parts.append(
         '# Load interactive/persistent profile overrides (use-gcloud / use-aws / use-github)\n'
         'if [ -r "$HOME/.config/wsl-agent-sandbox/active-overrides.env" ]; then\n'
@@ -250,11 +421,10 @@ def rebuild_secrets_env():
 
 def clear_overrides_section(section_name):
     overrides_file = os.path.join(STATE_DIR, "active-overrides.env")
-    if not os.path.isfile(overrides_file):
+    existing = read_agent_file_nofollow(overrides_file)
+    if existing is None:
         return
     try:
-        with open(overrides_file, "r", encoding="utf-8") as f:
-            existing = f.read()
         begin_tag = f"# >>> {section_name} >>>"
         end_tag = f"# <<< {section_name} <<<"
         pattern = re.compile(
@@ -396,10 +566,7 @@ def seed_github(cfg, prev_meta):
             input_text=token + "\n",
         )
     else:
-        existing = ""
-        if os.path.isfile(hosts_file):
-            with open(hosts_file, "r", encoding="utf-8") as f:
-                existing = f.read()
+        existing = read_agent_file_nofollow(hosts_file) or ""
         order, blocks = parse_gh_hosts_yml(existing)
         # Write each distinct hostname (with active_prof winning for its hostname)
         for p in profiles:
@@ -421,7 +588,7 @@ def seed_github(cfg, prev_meta):
         rendered = render_gh_hosts_yml(remaining_order, blocks)
         if rendered.strip():
             write_agent_file(hosts_file, rendered, mode=0o600, dir_mode=0o700)
-        elif os.path.isfile(hosts_file):
+        else:
             remove_file_quiet(hosts_file)
 
     if setup_git and not proxy_url and shutil.which("gh"):
@@ -453,9 +620,8 @@ def seed_github(cfg, prev_meta):
 def clear_github(prev_meta):
     hosts_file = os.path.join(AGENT_HOME, ".config", "gh", "hosts.yml")
     hosts_to_remove = set((prev_meta or {}).get("hosts", ["github.com"]))
-    if os.path.isfile(hosts_file):
-        with open(hosts_file, "r", encoding="utf-8") as f:
-            existing = f.read()
+    existing = read_agent_file_nofollow(hosts_file)
+    if existing is not None:
         order, blocks = parse_gh_hosts_yml(existing)
         for h in hosts_to_remove:
             blocks.pop(h, None)
@@ -475,11 +641,13 @@ def seed_aws(cfg, prev_meta):
     conf_file = os.path.join(aws_dir, "config")
 
     creds = configparser.RawConfigParser()
-    if os.path.isfile(cred_file):
-        creds.read(cred_file, encoding="utf-8")
+    cred_raw = read_agent_file_nofollow(cred_file)
+    if cred_raw is not None:
+        creds.read_string(cred_raw)
     conf = configparser.RawConfigParser()
-    if os.path.isfile(conf_file):
-        conf.read(conf_file, encoding="utf-8")
+    conf_raw = read_agent_file_nofollow(conf_file)
+    if conf_raw is not None:
+        conf.read_string(conf_raw)
 
     new_profiles = []
     profiles_raw = cfg.get("profiles", [])
@@ -551,9 +719,10 @@ def clear_aws(prev_meta):
     conf_file = os.path.join(aws_dir, "config")
     managed_profiles = (prev_meta or {}).get("profiles", ["default"])
 
-    if os.path.isfile(cred_file):
+    cred_raw = read_agent_file_nofollow(cred_file)
+    if cred_raw is not None:
         creds = configparser.RawConfigParser()
-        creds.read(cred_file, encoding="utf-8")
+        creds.read_string(cred_raw)
         for p in managed_profiles:
             creds.remove_section(p)
         if creds.sections():
@@ -563,9 +732,10 @@ def clear_aws(prev_meta):
         else:
             remove_file_quiet(cred_file)
 
-    if os.path.isfile(conf_file):
+    conf_raw = read_agent_file_nofollow(conf_file)
+    if conf_raw is not None:
         conf = configparser.RawConfigParser()
-        conf.read(conf_file, encoding="utf-8")
+        conf.read_string(conf_raw)
         for p in managed_profiles:
             conf.remove_section("default" if p == "default" else f"profile {p}")
         if conf.sections():
@@ -634,8 +804,9 @@ def seed_gcloud(cfg, prev_meta):
         # Ensure the named configuration file exists with account/project/region/zone
         gcloud_cfg_path = os.path.join(configs_dir, f"config_{cfg_name}")
         gcfg = configparser.RawConfigParser()
-        if os.path.isfile(gcloud_cfg_path):
-            gcfg.read(gcloud_cfg_path, encoding="utf-8")
+        gcfg_raw = read_agent_file_nofollow(gcloud_cfg_path)
+        if gcfg_raw is not None:
+            gcfg.read_string(gcfg_raw)
         if client_email or project:
             if not gcfg.has_section("core"):
                 gcfg.add_section("core")
@@ -765,7 +936,7 @@ def clear_gcloud(prev_meta):
     for cfg_name in (prev_meta or {}).get("profiles", []):
         if cfg_name != "default":
             remove_file_quiet(os.path.join(configs_dir, f"config_{cfg_name}"))
-    if os.path.isfile(os.path.join(gcloud_dir, "active_config")):
+    if read_agent_file_nofollow(os.path.join(gcloud_dir, "active_config")) is not None:
         write_agent_file(os.path.join(gcloud_dir, "active_config"), "default\n", mode=0o600, dir_mode=0o700)
     write_service_env("gcloud", {})
     clear_overrides_section("gcloud")
@@ -1114,10 +1285,7 @@ def extract_managed_block(text, start_marker, end_marker):
     return "\n".join(out).strip("\n")
 
 def update_ssh_config(git_hosts_block=None, ssh_hosts_block=None, ssh_defaults_block=None):
-    existing = ""
-    if os.path.isfile(SSH_CONFIG_FILE):
-        with open(SSH_CONFIG_FILE, "r", encoding="utf-8") as f:
-            existing = f.read()
+    existing = read_agent_file_nofollow(SSH_CONFIG_FILE) or ""
 
     eff_git_hosts = (
         extract_managed_block(existing, GIT_SSH_HOSTS_START, GIT_SSH_HOSTS_END)
@@ -1182,10 +1350,7 @@ def known_hosts_covers_host(known_hosts_lines, hostname, port=None):
     return False
 
 def update_gitconfig_include(enable_include):
-    existing = ""
-    if os.path.isfile(GIT_USER_CONFIG_FILE):
-        with open(GIT_USER_CONFIG_FILE, "r", encoding="utf-8") as f:
-            existing = f.read()
+    existing = read_agent_file_nofollow(GIT_USER_CONFIG_FILE) or ""
     user_body = strip_managed_block(existing, GIT_CONFIG_INCLUDE_START, GIT_CONFIG_INCLUDE_END).strip("\n")
 
     sections = []
@@ -1363,12 +1528,12 @@ def seed_git(cfg, prev_meta):
             expected_basenames.add("allowed_signers")
 
     # Prune any stale managed files inside GIT_SSH_MANAGED_DIR
-    real_home = os.path.realpath(AGENT_HOME)
-    real_managed = os.path.realpath(GIT_SSH_MANAGED_DIR)
-    if real_managed.startswith(real_home + os.sep) and os.path.isdir(real_managed):
-        for entry in os.listdir(real_managed):
+    try:
+        for entry in listdir_agent_dir_nofollow(GIT_SSH_MANAGED_DIR):
             if entry not in expected_basenames:
-                remove_file_quiet(os.path.join(real_managed, entry))
+                remove_file_quiet(os.path.join(GIT_SSH_MANAGED_DIR, entry))
+    except FileNotFoundError:
+        pass
 
     global_shkc = cfg.get("strictHostKeyChecking") or ""
     global_identities_only = bool(cfg.get("identitiesOnly", True))
@@ -1489,16 +1654,12 @@ def clear_git(prev_meta):
     update_ssh_config(git_hosts_block="")
     remove_file_quiet(GIT_MANAGED_CONFIG_FILE)
     update_gitconfig_include(False)
-    real_home = os.path.realpath(AGENT_HOME)
-    if os.path.isdir(GIT_SSH_MANAGED_DIR):
-        real_managed = os.path.realpath(GIT_SSH_MANAGED_DIR)
-        if real_managed.startswith(real_home + os.sep):
-            for entry in os.listdir(real_managed):
-                remove_file_quiet(os.path.join(real_managed, entry))
-            try:
-                os.rmdir(real_managed)
-            except OSError:
-                pass
+    try:
+        for entry in listdir_agent_dir_nofollow(GIT_SSH_MANAGED_DIR):
+            remove_file_quiet(os.path.join(GIT_SSH_MANAGED_DIR, entry))
+        remove_agent_empty_dir_quiet(GIT_SSH_MANAGED_DIR)
+    except FileNotFoundError:
+        pass
 
 def seed_ssh(cfg, prev_meta):
     ensure_agent_dir(SSH_DIR, mode=0o700)
@@ -1587,12 +1748,12 @@ def seed_ssh(cfg, prev_meta):
         has_known_hosts = True
 
     # Prune any stale managed key/cert/known_hosts files inside SSH_MANAGED_DIR
-    real_home = os.path.realpath(AGENT_HOME)
-    real_managed = os.path.realpath(SSH_MANAGED_DIR)
-    if real_managed.startswith(real_home + os.sep) and os.path.isdir(real_managed):
-        for entry in os.listdir(real_managed):
+    try:
+        for entry in listdir_agent_dir_nofollow(SSH_MANAGED_DIR):
             if entry not in expected_basenames:
-                remove_file_quiet(os.path.join(real_managed, entry))
+                remove_file_quiet(os.path.join(SSH_MANAGED_DIR, entry))
+    except FileNotFoundError:
+        pass
 
     default_key = cfg.get("defaultKey") or ""
     global_shkc = cfg.get("strictHostKeyChecking") or ""
@@ -1692,16 +1853,12 @@ def seed_ssh(cfg, prev_meta):
 
 def clear_ssh(prev_meta):
     merge_ssh_config("", "")
-    real_home = os.path.realpath(AGENT_HOME)
-    if os.path.isdir(SSH_MANAGED_DIR):
-        real_managed = os.path.realpath(SSH_MANAGED_DIR)
-        if real_managed.startswith(real_home + os.sep):
-            for entry in os.listdir(real_managed):
-                remove_file_quiet(os.path.join(real_managed, entry))
-            try:
-                os.rmdir(real_managed)
-            except OSError:
-                pass
+    try:
+        for entry in listdir_agent_dir_nofollow(SSH_MANAGED_DIR):
+            remove_file_quiet(os.path.join(SSH_MANAGED_DIR, entry))
+        remove_agent_empty_dir_quiet(SSH_MANAGED_DIR)
+    except FileNotFoundError:
+        pass
 
 def seed_env(cfg, prev_meta):
     env_vars = {}
