@@ -963,8 +963,32 @@ function Invoke-Doctor {
             Write-Host "  [FAIL] /etc/resolv.conf check failed ($resolvCheck; run '.\box.ps1 apply' to fix)"
             $hasFail = $true
         }
+        $resolvedState = (& $wslCmd.Source -d $distro -u root -- sh -c "systemctl is-active systemd-resolved.service 2>/dev/null || echo inactive" | Out-String).Trim()
+        if ($resolvedState -eq 'active') {
+            Write-Host "  [WARN] systemd-resolved.service is active inside '$distro' and may contend with other WSL distros on 127.0.0.53:53 (run '.\box.ps1 apply' to mask it)"
+        }
+        $agentUid = [int]$Config.agentUser.uid
+        $dupRuleCheck = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -d /sys/class/net/loopback0 ]; then r=$(ip -4 rule show 2>/dev/null); m=$(printf "%s\n" "$r" | grep -c "0x2604" || true); u=$(printf "%s\n" "$r" | grep -c "uidrange $1-$1" || true); if [ "$m" -gt 1 ] || [ "$u" -gt 1 ]; then echo DUP; else echo OK; fi; else echo OK; fi' _ $agentUid 2>$null | Out-String).Trim()
+        if ($dupRuleCheck -eq 'DUP') {
+            Write-Host "  [WARN] Duplicate mirrored-loopback ip rules detected in shared WSL2 VM (run '.\box.ps1 apply' or 'wsl --shutdown' to reset)"
+        }
     } else {
         Write-Host "  [WARN] Distro '$distro' is not installed yet (run '.\box.ps1 init')"
+    }
+
+    $blockHostForDoctor = $true
+    if ($Config.network -and $Config.network.PSObject.Properties['blockHostAndLan'] -and $null -ne $Config.network.blockHostAndLan) {
+        $blockHostForDoctor = [bool]$Config.network.blockHostAndLan
+    }
+    $blockedCidrsForDoctor = @()
+    if ($Config.network -and $Config.network.PSObject.Properties['blockedCidrs'] -and $null -ne $Config.network.blockedCidrs) {
+        $blockedCidrsForDoctor = @($Config.network.blockedCidrs)
+    }
+    if ($blockHostForDoctor -and ($blockedCidrsForDoctor -contains '100.64.0.0/10')) {
+        $cgnatIps = @(Get-WindowsHostIPs | Where-Object { $_ -match '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' })
+        if ($cgnatIps.Count -gt 0) {
+            Write-Host "  [WARN] Active Windows VPN/CGNAT interface detected ($($cgnatIps -join ', ')) while network.blockedCidrs blocks 100.64.0.0/10; internal VPN or transparent-proxy traffic inside '$distro' will be dropped by policy (see docs/network-vpn-diagnostics.md)"
+        }
     }
 
     # 4. Docker Desktop bridge & WSL proxy check

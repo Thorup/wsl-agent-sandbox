@@ -1458,6 +1458,30 @@ Assert-Throws "Rejects unknown property under agentContext" {
     Assert-BoxConfigValid -Config $badExtra
 } 'agentContext'
 
+# Global .wslconfig warning tests (localhostForwarding=false & mirrored + dnsTunneling=false)
+$tmpWslCfgRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-wslcfg-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpWslCfgRoot -Force | Out-Null
+try {
+    $cfgLocalhostFalse = Join-Path $tmpWslCfgRoot 'localhost-false.ini'
+    Set-Content -LiteralPath $cfgLocalhostFalse -Value "[wsl2]`nlocalhostForwarding=false`n" -Encoding UTF8
+    $w1 = @(Get-GlobalWslConfigWarnings -WslConfigPath $cfgLocalhostFalse)
+    Assert-True "Get-GlobalWslConfigWarnings warns on localhostForwarding=false" ($w1.Count -eq 1 -and $w1[0] -match 'localhostForwarding=false')
+
+    $cfgMirroredNoTunnel = Join-Path $tmpWslCfgRoot 'mirrored-notunnel.ini'
+    Set-Content -LiteralPath $cfgMirroredNoTunnel -Value "[wsl2]`nnetworkingMode=mirrored`ndnsTunneling=false`n" -Encoding UTF8
+    $w2 = @(Get-GlobalWslConfigWarnings -WslConfigPath $cfgMirroredNoTunnel)
+    Assert-True "Get-GlobalWslConfigWarnings warns on mirrored + dnsTunneling=false" ($w2.Count -eq 1 -and $w2[0] -match 'dnsTunneling=false')
+
+    $cfgMirroredOk = Join-Path $tmpWslCfgRoot 'mirrored-ok.ini'
+    Set-Content -LiteralPath $cfgMirroredOk -Value "[wsl2]`nnetworkingMode=mirrored`ndnsTunneling=true`nlocalhostForwarding=true`n" -Encoding UTF8
+    $w3 = @(Get-GlobalWslConfigWarnings -WslConfigPath $cfgMirroredOk)
+    Assert-True "Get-GlobalWslConfigWarnings emits zero warnings for mirrored + dnsTunneling=true" ($w3.Count -eq 0)
+} finally {
+    if (Test-Path -LiteralPath $tmpWslCfgRoot) {
+        Remove-Item -LiteralPath $tmpWslCfgRoot -Recurse -Force
+    }
+}
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {

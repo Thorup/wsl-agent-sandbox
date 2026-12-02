@@ -266,13 +266,17 @@ function Sync-DockerDesktopSocketBridge {
 }
 
 function Get-GlobalWslConfigWarnings {
+    param([string]$WslConfigPath = '')
     $warnings = @()
-    $wslCfg = Join-Path $env:USERPROFILE '.wslconfig'
+    $wslCfg = if ([string]::IsNullOrWhiteSpace($WslConfigPath)) {
+        Join-Path $env:USERPROFILE '.wslconfig'
+    } else {
+        $WslConfigPath
+    }
     if (Test-Path -LiteralPath $wslCfg -PathType Leaf) {
         $content = Get-Content -LiteralPath $wslCfg -Raw -ErrorAction SilentlyContinue
-        if ($content -match '(?im)^\s*networkingMode\s*=\s*mirrored\b') {
-            # Informational only: box-hardening.sh blocks oifname "loopback0" for agent UID in mirrored mode
-            # while keeping Windows -> WSL localhost browsing and WSL-internal lo working.
+        if ($content -match '(?im)^\s*networkingMode\s*=\s*mirrored\b' -and $content -match '(?im)^\s*dnsTunneling\s*=\s*false\b') {
+            $warnings += "Global '$wslCfg' sets networkingMode=mirrored with dnsTunneling=false. Multi-VPN setups work best with dnsTunneling=true; if you intentionally keep dnsTunneling=false, run '.\box.ps1 apply' so /etc/resolv.conf preserves live non-tunneling nameservers."
         }
         if ($content -match '(?im)^\s*localhostForwarding\s*=\s*false\b') {
             $warnings += "Global '$wslCfg' sets localhostForwarding=false. Browsing WSL localhost websites from Windows requires localhostForwarding=true."
