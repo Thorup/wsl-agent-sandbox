@@ -468,6 +468,26 @@ class TestRepoContracts(unittest.TestCase):
         self.assertIn("/etc/wsl.conf", apply_body, "Invoke-Apply must detect /etc/wsl.conf updates")
         self.assertIn("--terminate", apply_body, "Invoke-Apply must restart distro when /etc/wsl.conf changes")
 
+        # Shared mirrored loopback mark bitmasking and Invoke-Destroy cleanup (#272)
+        self.assertIn(
+            "ct mark set ct mark |",
+            hardening_sh,
+            "box-hardening.sh must bitwise-OR SHARED_MARK_HEX in wsl_agent_sandbox_shared",
+        )
+        destroy_match = re.search(r"function Invoke-Destroy\s*\{(.*?)\n\}", box_ps1, re.DOTALL)
+        self.assertIsNotNone(destroy_match, "Could not locate Invoke-Destroy in box.ps1")
+        destroy_body = destroy_match.group(1)
+        self.assertIn(
+            "wsl_agent_sandbox_shared",
+            destroy_body,
+            "Invoke-Destroy must clean up wsl_agent_sandbox_shared when no other sandbox mangle tables remain",
+        )
+        self.assertIn(
+            "0x00002604",
+            destroy_body,
+            "Invoke-Destroy must clean up shared 0x00002604 ip rules when no other sandbox mangle tables remain",
+        )
+
     def test_box_context_explain_catalog_matches_box_schema(self):
         import importlib.util
 

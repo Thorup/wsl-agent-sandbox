@@ -383,17 +383,17 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
         lines.extend([
             "    chain mangle_output {",
             "        type route hook output priority mangle; policy accept;",
-            f"        ct mark {SHARED_MARK_HEX} meta mark set {SHARED_MARK_HEX} accept",
             f"        meta skuid != {agent_uid} accept",
+            f"        ct mark & {SHARED_MARK_HEX} == {SHARED_MARK_HEX} meta mark set meta mark | {SHARED_MARK_HEX} accept",
         ])
         if allowed_tcp:
             ports = ", ".join(str(p) for p in allowed_tcp)
-            lines.append(f"        ip daddr 127.0.0.0/8 tcp dport {{ {ports} }} meta mark set {SHARED_MARK_HEX} accept")
-            lines.append(f"        ip6 daddr ::1 tcp dport {{ {ports} }} meta mark set {SHARED_MARK_HEX} accept")
+            lines.append(f"        ip daddr 127.0.0.0/8 tcp dport {{ {ports} }} meta mark set meta mark | {SHARED_MARK_HEX} accept")
+            lines.append(f"        ip6 daddr ::1 tcp dport {{ {ports} }} meta mark set meta mark | {SHARED_MARK_HEX} accept")
         if allowed_udp:
             ports = ", ".join(str(p) for p in allowed_udp)
-            lines.append(f"        ip daddr 127.0.0.0/8 udp dport {{ {ports} }} meta mark set {SHARED_MARK_HEX} accept")
-            lines.append(f"        ip6 daddr ::1 udp dport {{ {ports} }} meta mark set {SHARED_MARK_HEX} accept")
+            lines.append(f"        ip daddr 127.0.0.0/8 udp dport {{ {ports} }} meta mark set meta mark | {SHARED_MARK_HEX} accept")
+            lines.append(f"        ip6 daddr ::1 udp dport {{ {ports} }} meta mark set meta mark | {SHARED_MARK_HEX} accept")
         lines.append("    }")
 
     drop_action = "jump log_and_drop" if log_drops else "drop"
@@ -470,18 +470,22 @@ def render_nftables_rules(has_loopback0, probe_log_support=True):
     return "\n".join(lines) + "\n", block_host_and_lan, egress_cfg
 
 def install_nftables_rules(conf_file, rules_text):
+    atomic_text = (
+        f"table inet {NFT_TABLE} {{}}\n"
+        f"flush table inet {NFT_TABLE}\n"
+        + rules_text
+    )
     with open(conf_file, "w", encoding="utf-8") as f:
-        f.write(rules_text)
+        f.write(atomic_text)
     os.chmod(conf_file, 0o600)
 
-    # Validate candidate ruleset before deleting active tables so failed loads never fail open.
+    # Validate candidate ruleset before touching active tables so failed loads never fail open.
     res_check = run(["nft", "-c", "-f", conf_file], check=False)
     if res_check.returncode != 0:
         print(f"[box-hardening] ERROR validating nftables config: {res_check.stderr}", file=sys.stderr)
         sys.exit(1)
 
-    # Replace ONLY our table so Docker / other distros / other profiles are never disrupted.
-    run(["nft", "delete", "table", "inet", NFT_TABLE], check=False)
+    # Clean up legacy table names only; NFT_TABLE itself is flushed and replaced atomically in one nft -f call.
     run(["nft", "delete", "table", "inet", "wsl_agent_sandbox"], check=False)
     run(["nft", "delete", "table", "inet", "ubuntu_agent_box"], check=False)
     res = run(["nft", "-f", conf_file], check=False)
@@ -929,7 +933,7 @@ def sync_shared_nft_prerouting(enable_shared):
             "    }\n"
             "}\n"
             f"flush chain inet {SHARED_NFT_TABLE} prerouting\n"
-            f'add rule inet {SHARED_NFT_TABLE} prerouting iifname "loopback0" ct mark set {SHARED_MARK_HEX}\n'
+            f'add rule inet {SHARED_NFT_TABLE} prerouting iifname "loopback0" ct mark set ct mark | {SHARED_MARK_HEX}\n'
         )
         r = subprocess.run(["nft", "-f", "-"], input=shared_script, text=True, capture_output=True)
         if r.returncode != 0:
@@ -953,9 +957,11 @@ def any_sandbox_mangle_tables_active():
     return False
 
 def sync_mirrored_ip_rules(enable_uid, enable_shared):
+    masked_mark = f"{SHARED_MARK_HEX}/{SHARED_MARK_HEX}"
     for fam, target, wsl_table in [("-4", "127.0.0.0/8", "127"), ("-6", "::1/128", "127")]:
         legacy_and_uid_specs = [
             ["pref", "0", "to", target, "fwmark", LEGACY_MARK_HEX, "lookup", wsl_table],
+            ["pref", "0", "to", target, "fwmark", SHARED_MARK_HEX, "lookup", wsl_table],
             ["pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"],
             ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", LEGACY_MARK_HEX, "lookup", "local"],
             ["pref", "0", "not", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "fwmark", SHARED_MARK_HEX, "lookup", "local"],
@@ -969,19 +975,20 @@ def sync_mirrored_ip_rules(enable_uid, enable_shared):
             existing = run(["ip", fam, "rule", "show"], check=False).stdout
             target_prefix = target.split("/")[0]
             has_shared = any(
-                ("0x2604" in ln or SHARED_MARK_HEX in ln)
+                ("0x2604/0x2604" in ln or masked_mark in ln)
                 and target_prefix in ln
                 and f"lookup {wsl_table}" in ln
                 for ln in existing.splitlines()
             )
             if not has_shared:
-                run(["ip", fam, "rule", "add", "pref", "0", "to", target, "fwmark", SHARED_MARK_HEX, "lookup", wsl_table], check=False)
+                run(["ip", fam, "rule", "add", "pref", "0", "to", target, "fwmark", masked_mark, "lookup", wsl_table], check=False)
             run(["ip", fam, "rule", "add", "pref", "0", "to", target, "uidrange", f"{agent_uid}-{agent_uid}", "lookup", "local"], check=False)
         elif not enable_shared:
-            for _ in range(4):
-                r = run(["ip", fam, "rule", "del", "pref", "0", "to", target, "fwmark", SHARED_MARK_HEX, "lookup", wsl_table], check=False)
-                if r.returncode != 0:
-                    break
+            for mark_spec in (masked_mark, SHARED_MARK_HEX):
+                for _ in range(4):
+                    r = run(["ip", fam, "rule", "del", "pref", "0", "to", target, "fwmark", mark_spec, "lookup", wsl_table], check=False)
+                    if r.returncode != 0:
+                        break
 
 install_nftables_rules(nft_conf_file, nft_text)
 
