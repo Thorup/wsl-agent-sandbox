@@ -224,6 +224,34 @@ function Wait-WslSystemdReady {
     return $false
 }
 
+function Invoke-BoundedDockerCli {
+    param(
+        [Parameter(Mandatory)][string]$DockerExePath,
+        [Parameter(Mandatory)][string]$Arguments,
+        [int]$TimeoutMs = 15000
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $DockerExePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch { Write-Verbose "Ignoring timeout kill error: $($_.Exception.Message)" }
+            return $false
+        }
+        [void]$stdoutTask.GetAwaiter().GetResult()
+        [void]$stderrTask.GetAwaiter().GetResult()
+        return ($proc.ExitCode -eq 0)
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function Sync-DockerDesktopSocketBridge {
     <#
     .SYNOPSIS
@@ -243,14 +271,17 @@ function Sync-DockerDesktopSocketBridge {
     }
 
     # Verify socket exists inside docker-desktop; if Docker Desktop is paused in Resource Saver
-    # mode, wake the Linux engine cleanly using a zero-image write call (network create/rm).
+    # mode, wake the Linux engine cleanly using a bounded internal network create/rm call.
     $hasSock = (& wsl.exe -d docker-desktop -- sh -c '[ -S /tmp/docker-desktop-root/run/docker.sock ] && echo YES || echo NO' 2>$null | Out-String).Trim()
     if ($hasSock -ne 'YES') {
         $dockerExe = Get-Command docker.exe -ErrorAction SilentlyContinue
         if ($dockerExe) {
             Write-Host "[docker-bridge] Waking Docker Desktop Linux engine from Resource Saver mode..."
-            & $dockerExe.Source network create __wsl_agent_sandbox_wake 2>$null | Out-Null
-            & $dockerExe.Source network rm __wsl_agent_sandbox_wake 2>$null | Out-Null
+            try {
+                [void](Invoke-BoundedDockerCli -DockerExePath $dockerExe.Source -Arguments 'network create --internal __wsl_agent_sandbox_wake' -TimeoutMs 15000)
+            } finally {
+                [void](Invoke-BoundedDockerCli -DockerExePath $dockerExe.Source -Arguments 'network rm __wsl_agent_sandbox_wake' -TimeoutMs 15000)
+            }
             Start-Sleep -Seconds 1
         }
         $hasSock = (& wsl.exe -d docker-desktop -- sh -c '[ -S /tmp/docker-desktop-root/run/docker.sock ] && echo YES || echo NO' 2>$null | Out-String).Trim()
@@ -259,8 +290,9 @@ function Sync-DockerDesktopSocketBridge {
         }
     }
 
-    # Always refresh the bind-mount so a Docker Desktop Resource Saver restart never leaves a stale mount
-    $bindCmd = 'mkdir -p /mnt/host/wsl/box-binds && chmod 0700 /mnt/host/wsl/box-binds && umount /mnt/host/wsl/box-binds/dd-upstream.sock 2>/dev/null || true; rm -f /mnt/host/wsl/box-binds/dd-upstream.sock && touch /mnt/host/wsl/box-binds/dd-upstream.sock && chmod 0600 /mnt/host/wsl/box-binds/dd-upstream.sock && mount --bind /tmp/docker-desktop-root/run/docker.sock /mnt/host/wsl/box-binds/dd-upstream.sock'
+    # Skip remount when dd-upstream.sock is already a single mount pointing at the live socket inode;
+    # otherwise unwind any stacked/stale mounts with bounded umount -l before re-binding.
+    $bindCmd = 'src=/tmp/docker-desktop-root/run/docker.sock; dst=/mnt/host/wsl/box-binds/dd-upstream.sock; mkdir -p /mnt/host/wsl/box-binds && chmod 0700 /mnt/host/wsl/box-binds; cnt=$(grep -c " $dst " /proc/self/mountinfo 2>/dev/null || true); src_id=$(stat -c "%d:%i" "$src" 2>/dev/null || true); dst_id=$(stat -c "%d:%i" "$dst" 2>/dev/null || true); if [ "$cnt" = "1" ] && [ -S "$dst" ] && [ -n "$src_id" ] && [ "$src_id" = "$dst_id" ]; then exit 0; fi; i=0; while grep -q " $dst " /proc/self/mountinfo 2>/dev/null && [ "$i" -lt 16 ]; do umount -l "$dst" 2>/dev/null || umount "$dst" 2>/dev/null || break; i=$((i + 1)); done; rm -f "$dst" 2>/dev/null || true; [ -e "$dst" ] || touch "$dst"; chmod 0600 "$dst" && mount --bind "$src" "$dst"'
     & wsl.exe -d docker-desktop -- sh -c $bindCmd
     return ($LASTEXITCODE -eq 0)
 }

@@ -1482,6 +1482,18 @@ try {
     }
 }
 
+# Sync-DockerDesktopSocketBridge idempotency & bounded wake checks (#277)
+$wslLibAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'scripts\lib\Wsl.ps1'), [ref]$null, [ref]$null)
+$syncBridgeAst = $wslLibAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-DockerDesktopSocketBridge'
+}, $true)
+Assert-True "Found Sync-DockerDesktopSocketBridge AST in Wsl.ps1" ($null -ne $syncBridgeAst)
+$syncBridgeText = $syncBridgeAst.Extent.Text
+Assert-True "Sync-DockerDesktopSocketBridge checks /proc/self/mountinfo and stat -c for idempotency" ($syncBridgeText -match '/proc/self/mountinfo' -and $syncBridgeText -match 'stat -c')
+Assert-True "Sync-DockerDesktopSocketBridge unwinds stacked mounts with umount -l" ($syncBridgeText -match 'umount -l')
+Assert-True "Sync-DockerDesktopSocketBridge uses --internal wake network with bounded CLI" ($syncBridgeText -match 'network create --internal __wsl_agent_sandbox_wake' -and $syncBridgeText -match 'Invoke-BoundedDockerCli')
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {

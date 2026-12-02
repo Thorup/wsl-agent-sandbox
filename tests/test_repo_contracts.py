@@ -514,6 +514,14 @@ class TestRepoContracts(unittest.TestCase):
         self.assertIn("systemd-resolved.service", doctor_body, "Invoke-Doctor must check systemd-resolved.service")
         self.assertIn("100.64.0.0/10", doctor_body, "Invoke-Doctor must check 100.64.0.0/10 VPN/CGNAT overlap")
 
+        # Sync-DockerDesktopSocketBridge must be idempotent and unwind stacked mounts with umount -l (#277)
+        bridge_match = re.search(r"function Sync-DockerDesktopSocketBridge\s*\{(.*?)\n\}", wsl_ps1, re.DOTALL)
+        self.assertIsNotNone(bridge_match, "Could not locate Sync-DockerDesktopSocketBridge in Wsl.ps1")
+        bridge_body = bridge_match.group(1)
+        self.assertIn("/proc/self/mountinfo", bridge_body)
+        self.assertIn("stat -c", bridge_body)
+        self.assertIn("umount -l", bridge_body)
+
     def test_box_context_explain_catalog_matches_box_schema(self):
         import importlib.util
 
