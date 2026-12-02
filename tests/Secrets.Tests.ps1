@@ -812,6 +812,28 @@ try {
         Build-SeedSecretsPayload -ManifestPath $badJiraMtlsManifest -AgentName 'agent'
     } 'mtls'
 
+    $badJiraHttpManifest = Join-Path $tmpDir 'bad-jira-http.json'
+    [System.IO.File]::WriteAllText($badJiraHttpManifest, (@{
+        jira = @{ server = 'http://jira.internal:8080'; login = 'alice@example.com'; apiToken = 'tok'; installation = 'local'; proxyInject = $true }
+    } | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Throws "Rejects jira.proxyInject with plain http:// server URL" {
+        Build-SeedSecretsPayload -ManifestPath $badJiraHttpManifest -AgentName 'agent' | Out-Null
+    } 'https://'
+
+    $localJiraProxyManifest = Join-Path $tmpDir 'local-jira-proxy.json'
+    [System.IO.File]::WriteAllText($localJiraProxyManifest, (@{
+        jira = @{ server = 'https://jira.example.com'; login = 'alice@example.com'; apiToken = 'tok'; installation = 'local'; proxyInject = $true }
+    } | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    $localJiraStream = @(Build-SeedSecretsPayload -ManifestPath $localJiraProxyManifest -AgentName 'agent' 3>&1)
+    $localJiraWarnings = @($localJiraStream | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    $localJiraBuilt = @($localJiraStream | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] }) | Select-Object -First 1
+    Assert-True "Warns on jira installation=local with proxyInject=true while allowing https:// server" (
+        $localJiraWarnings.Count -eq 1 -and
+        ($localJiraWarnings[0].Message -match 'blockHostAndLan') -and
+        ($localJiraWarnings[0].Message -match 'https://') -and
+        $localJiraBuilt.Payload.services.jira.server -eq 'http://127.0.0.1:3129/jira'
+    )
+
     $ttlBuilt = Build-SeedSecretsPayload -ManifestPath $proxyManifest -AgentName 'agent' -Ttl '2h'
     Assert-True "TTL 2h resolves to 7200 seconds in payload" ($ttlBuilt.Payload.ttlSeconds -eq 7200 -and $ttlBuilt.Payload.serviceTtls.claude -eq 7200)
     Assert-Throws "Rejects invalid -Ttl format" {
