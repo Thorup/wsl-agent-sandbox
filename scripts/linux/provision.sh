@@ -243,7 +243,7 @@ enforce_sudo_hardening
 
 # Enable systemd services (active after WSL restart with systemd=true)
 chmod 0755 /usr/local/sbin/box-hardening.sh
-chmod 0644 /etc/systemd/system/box-hardening.service /etc/systemd/system/docker-policy-proxy.service
-systemctl enable box-hardening.service docker-policy-proxy.service >/dev/null 2>&1 || true
+chmod 0644 /etc/systemd/system/box-hardening.service /etc/systemd/system/box-ttl-sweep.service /etc/systemd/system/docker-policy-proxy.service
+systemctl enable box-hardening.service box-ttl-sweep.service docker-policy-proxy.service >/dev/null 2>&1 || true
 
 log "Provisioning complete! Restart the WSL distro so /etc/wsl.conf and systemd take effect."
