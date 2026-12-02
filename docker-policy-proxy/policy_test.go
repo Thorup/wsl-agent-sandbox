@@ -2018,3 +2018,154 @@ func TestLegacyBuildDockerfileParserHardening(t *testing.T) {
 		t.Fatalf("expected 403 for form-encoded POST /build, got %d", code)
 	}
 }
+
+func TestImageTenantIsolation(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "dpp-img-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+
+	upSock := filepath.Join(sockDir, "up.sock")
+	pxSock := filepath.Join(sockDir, "px.sock")
+	const distro = "sandbox-a"
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/images/host-secret:latest/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Id":"sha256:host","Config":{"Labels":{}}}`))
+	})
+	mux.HandleFunc("/images/other-tenant:latest/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Id":"sha256:other","Config":{"Labels":{"com.wsl-agent-sandbox.distro":"sandbox-b"}}}`))
+	})
+	mux.HandleFunc("/images/sandbox-owned:latest/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Id":"sha256:owned","Config":{"Labels":{"com.wsl-agent-sandbox.distro":"sandbox-a"}}}`))
+	})
+	mux.HandleFunc("/images/ghcr.io/sandbox-a/app:v1/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Id":"sha256:slashed","Config":{"Labels":{"com.wsl-agent-sandbox.distro":"sandbox-a"}}}`))
+	})
+	mux.HandleFunc("/images/alpine:latest/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Id":"sha256:alpine","Config":{"Labels":{}}}`))
+	})
+	mux.HandleFunc("/images/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"Id":"sha256:alpine"}]`))
+	})
+	mux.HandleFunc("/images/create", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"Pull complete"}`))
+	})
+	mux.HandleFunc("/images/prune", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream POST /images/prune when DistroName is set")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/images/get", func(w http.ResponseWriter, r *http.Request) {
+		for _, n := range r.URL.Query()["names"] {
+			if n != "sandbox-owned:latest" {
+				t.Errorf("unexpected /images/get upstream call for %q", n)
+			}
+		}
+		if len(r.URL.Query()["names"]) == 0 {
+			t.Errorf("unexpected un-scoped /images/get upstream call")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/images/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/get") {
+			if r.URL.Path != "/images/sandbox-owned:latest/get" && r.URL.Path != "/images/ghcr.io/sandbox-a/app:v1/get" {
+				t.Errorf("unexpected upstream export %s", r.URL.Path)
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if r.URL.Path != "/images/sandbox-owned:latest" {
+				t.Errorf("unexpected upstream DELETE %s", r.URL.Path)
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	upLn, err := net.Listen("unix", upSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upSrv := &http.Server{Handler: mux}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
+
+	pp := NewPolicyProxy(upSock, &Policy{Enabled: true, DistroName: distro}, log.New(io.Discard, "", 0))
+	defer pp.Close()
+
+	pxLn, err := net.Listen("unix", pxSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxSrv := &http.Server{Handler: pp}
+	go func() { _ = pxSrv.Serve(pxLn) }()
+	defer pxSrv.Close()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return net.Dial("unix", pxSock)
+			},
+		},
+	}
+	doReq := func(method, reqPath string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, "http://docker"+reqPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, reqPath, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Blocked: unowned or cross-tenant exports, deletions, bulk export, prune
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/images/host-secret:latest/get"},
+		{http.MethodGet, "/images/other-tenant:latest/get"},
+		{http.MethodGet, "/images/get"},
+		{http.MethodGet, "/images/get?names=host-secret:latest"},
+		{http.MethodDelete, "/images/host-secret:latest"},
+		{http.MethodDelete, "/images/other-tenant:latest"},
+		{http.MethodDelete, "/images/missing-image:latest"},
+		{http.MethodPost, "/images/prune"},
+	} {
+		if code := doReq(tc.method, tc.path); code != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s %s, got %d", tc.method, tc.path, code)
+		}
+	}
+
+	// Allowed: owned image exports/deletes and shared base image pull/list/inspect
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/images/sandbox-owned:latest/get"},
+		{http.MethodGet, "/images/ghcr.io/sandbox-a/app:v1/get"},
+		{http.MethodGet, "/images/get?names=sandbox-owned:latest"},
+		{http.MethodDelete, "/images/sandbox-owned:latest"},
+		{http.MethodPost, "/images/create?fromImage=alpine&tag=latest"},
+		{http.MethodGet, "/images/json"},
+		{http.MethodGet, "/images/alpine:latest/json"},
+	} {
+		if code := doReq(tc.method, tc.path); code != http.StatusOK {
+			t.Fatalf("expected 200 on %s %s, got %d", tc.method, tc.path, code)
+		}
+	}
+}

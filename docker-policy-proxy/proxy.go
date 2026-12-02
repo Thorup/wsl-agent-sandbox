@@ -124,6 +124,58 @@ func validateResourceRef(ref, kind string) error {
 	return nil
 }
 
+func escapeImageRefPath(ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\\?#\r\n\x00") {
+		return "", deny("invalid image identifier %q", ref)
+	}
+	segs := strings.Split(trimmed, "/")
+	escaped := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", deny("invalid image identifier %q", ref)
+		}
+		escaped = append(escaped, url.PathEscape(seg))
+	}
+	return strings.Join(escaped, "/"), nil
+}
+
+func (pp *PolicyProxy) checkImageOwned(imageRef, distro string) error {
+	if distro == "" {
+		return nil
+	}
+	escapedPath, err := escapeImageRefPath(imageRef)
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(pp.ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://docker/images/"+escapedPath+"/json", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := pp.upstreamClient.Do(req)
+	if err != nil {
+		return deny("failed verifying ownership of image %q: %v", imageRef, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return deny("image %q is not owned by this sandbox (upstream status %d)", imageRef, resp.StatusCode)
+	}
+	var info struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&info); err != nil {
+		return deny("failed decoding image %q metadata: %v", imageRef, err)
+	}
+	if info.Config.Labels[sandboxDistroLabel] != distro {
+		return deny("image %q belongs to host/another environment and is isolated by docker-policy-proxy", imageRef)
+	}
+	return nil
+}
+
 func (pp *PolicyProxy) checkNetworkInternal(nameOrID string) (bool, error) {
 	if err := validateResourceRef(nameOrID, "network"); err != nil {
 		return false, err
@@ -510,6 +562,24 @@ func (pp *PolicyProxy) enforceTenantIsolation(r *http.Request, norm string, pol 
 			}
 			return pp.checkNetworkStrictlyOwned(netRef, pol.DistroName)
 		}
+	case norm == "/images/get":
+		names := r.URL.Query()["names"]
+		if len(names) == 0 {
+			return deny("bulk image export (/images/get) is forbidden under tenant isolation")
+		}
+		for _, n := range names {
+			if err := pp.checkImageOwned(n, pol.DistroName); err != nil {
+				return err
+			}
+		}
+	case strings.HasPrefix(norm, "/images/") && strings.HasSuffix(norm, "/get"):
+		imgRef := strings.TrimSuffix(strings.TrimPrefix(norm, "/images/"), "/get")
+		return pp.checkImageOwned(imgRef, pol.DistroName)
+	case r.Method == http.MethodPost && norm == "/images/prune":
+		return deny("POST /images/prune is forbidden under tenant isolation")
+	case r.Method == http.MethodDelete && strings.HasPrefix(norm, "/images/"):
+		imgRef := strings.TrimPrefix(norm, "/images/")
+		return pp.checkImageOwned(imgRef, pol.DistroName)
 	}
 	return nil
 }
