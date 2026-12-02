@@ -1128,6 +1128,25 @@ func TestBuildKitDisabledWithNetworkOrRegistryRestrictions(t *testing.T) {
 			t.Fatalf("expected %s to be denied when AllowedRegistries is non-empty", ep)
 		}
 	}
+
+	// POST /build?version=2 invokes BuildKit and must follow the exact same BuildKit policy.
+	polDisabled := &Policy{Enabled: true, AllowBuildKit: false}
+	if err := polDisabled.CheckEndpoint(http.MethodPost, "/build", url.Values{"version": {"2"}}); err == nil {
+		t.Fatalf("expected POST /build?version=2 to be denied when AllowBuildKit is false")
+	}
+	qMixed, _ := url.ParseQuery("Version=%202%20&networkmode=none")
+	if err := polInternal.CheckEndpoint(http.MethodPost, "/build", qMixed); err == nil {
+		t.Fatalf("expected POST /build?Version=%%202%%20 to be denied when ForceInternalNetwork is true")
+	}
+	if err := polRegistries.CheckEndpoint(http.MethodPost, "/build", url.Values{"VERSION": {"2"}}); err == nil {
+		t.Fatalf("expected POST /build?VERSION=2 to be denied when AllowedRegistries is active")
+	}
+	if err := polDisabled.CheckEndpoint(http.MethodPost, "/v1.47/build", url.Values{"version": {"1"}, "version2": {"2"}, "t": {"img"}}); err != nil {
+		t.Fatalf("expected POST /v1.47/build?version=1 with AllowBuildKit=false to be allowed, got %v", err)
+	}
+	if err := polOpen.CheckEndpoint(http.MethodPost, "/build", url.Values{"version": {"2"}}); err != nil {
+		t.Fatalf("expected POST /build?version=2 to be allowed when BuildKit is enabled without restrictions, got %v", err)
+	}
 }
 
 func TestLegacyBuildWithForceInternalNetwork(t *testing.T) {
