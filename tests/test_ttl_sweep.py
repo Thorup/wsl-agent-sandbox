@@ -530,6 +530,83 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         ns["stop_upstream_ssh_agent"](pid_file=pid_file, sock_path=sock_path, proc_root=proc_root, expected_uid=0, kill_fn=fake_kill)
         self.assertEqual(signals_sent, [])
 
+    def test_gh_git_credential_helper_cleaned_on_clear_and_proxy_or_disabled(self):
+        ns = self._load_ns()
+        gitconfig_sample = "\n".join([
+            "[user]",
+            "\tname = Sandbox Agent",
+            "",
+            '[credential "https://github.com"]',
+            "\thelper = ",
+            "\thelper = !/usr/bin/gh auth git-credential",
+            "",
+            '[credential "https://custom.example.com"]',
+            "\thelper = cache",
+            "",
+            "# Managed by wsl-agent-sandbox (git) - START",
+            "[include]",
+            f"\tpath = {self.agent_home}/.ssh/wsl-agent-sandbox-git/gitconfig",
+            "# Managed by wsl-agent-sandbox (git) - END",
+            "",
+        ])
+
+        with mock.patch("os.chown", create=True), mock.patch("os.fchown", create=True):
+            # 1. clear_github removes gh credential helper while keeping user/custom/managed blocks
+            with open(ns["GIT_USER_CONFIG_FILE"], "w", encoding="utf-8") as f:
+                f.write(gitconfig_sample)
+            ns["clear_github"]({"hosts": ["github.com"]})
+            with open(ns["GIT_USER_CONFIG_FILE"], "r", encoding="utf-8") as f:
+                after_clear = f.read()
+            self.assertNotIn("gh auth git-credential", after_clear)
+            self.assertNotIn('credential "https://github.com"', after_clear)
+            self.assertIn("[user]", after_clear)
+            self.assertIn('credential "https://custom.example.com"', after_clear)
+            self.assertIn("# Managed by wsl-agent-sandbox (git) - START", after_clear)
+
+            # 2. seed_github with proxyBaseUrl (proxyInject: true) strips stale gh helper
+            with open(ns["GIT_USER_CONFIG_FILE"], "w", encoding="utf-8") as f:
+                f.write(gitconfig_sample)
+            meta = ns["seed_github"](
+                {
+                    "token": "sandbox-proxy-github-placeholder",
+                    "hostname": "github.com",
+                    "proxyBaseUrl": "http://127.0.0.1:3129/github",
+                    "setupGit": True,
+                },
+                {"hosts": ["github.com"]},
+            )
+            self.assertEqual(meta["hosts"], ["github.com"])
+            with open(ns["GIT_USER_CONFIG_FILE"], "r", encoding="utf-8") as f:
+                after_proxy = f.read()
+            self.assertNotIn("gh auth git-credential", after_proxy)
+            self.assertNotIn('credential "https://github.com"', after_proxy)
+            self.assertIn('credential "https://custom.example.com"', after_proxy)
+
+            # 3. seed_github with setupGit=False removes stale gh helper even without proxy
+            with open(ns["GIT_USER_CONFIG_FILE"], "w", encoding="utf-8") as f:
+                f.write(gitconfig_sample)
+            ns["seed_github"](
+                {
+                    "token": "ghp_direct_pat_value",
+                    "hostname": "github.com",
+                    "setupGit": False,
+                },
+                {"hosts": ["github.com"]},
+            )
+            with open(ns["GIT_USER_CONFIG_FILE"], "r", encoding="utf-8") as f:
+                after_disabled = f.read()
+            self.assertNotIn("gh auth git-credential", after_disabled)
+            self.assertNotIn('credential "https://github.com"', after_disabled)
+            self.assertIn("[user]", after_disabled)
+
+            # 4. Symlinked ~/.gitconfig must fail closed without touching target
+            os.unlink(ns["GIT_USER_CONFIG_FILE"])
+            os.symlink(self.cred_proxy_path, ns["GIT_USER_CONFIG_FILE"])
+            with self.assertRaises(ValueError):
+                ns["unset_gh_git_credential_helpers"](["github.com"])
+        with open(self.cred_proxy_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.secret_payload)
+
 
 if __name__ == "__main__":
     unittest.main()
