@@ -31,7 +31,7 @@ import tempfile
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".config", "wsl-agent-sandbox")
-STATE_FILE = os.path.join(STATE_DIR, "seeded-services.json")
+SUMMARY_JSON = os.path.join(STATE_DIR, "context-summary.json")
 OVERRIDES_FILE = os.path.join(STATE_DIR, "active-overrides.env")
 GCLOUD_DIR = os.path.join(HOME, ".config", "gcloud")
 CONFIGS_DIR = os.path.join(GCLOUD_DIR, "configurations")
@@ -40,12 +40,12 @@ ACTIVE_CFG_FILE = os.path.join(GCLOUD_DIR, "active_config")
 
 def load_gcloud_projects():
     projects = []
-    if os.path.isfile(STATE_FILE):
+    if os.path.isfile(SUMMARY_JSON):
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
+            with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
                 st = json.load(f)
-            gc = (st.get("services") or {}).get("gcloud") or {}
-            details = gc.get("projectDetails")
+            gc = ((st.get("seededServices") or {}).get("gcloud")) or {}
+            details = gc.get("projects")
             if isinstance(details, list) and details:
                 projects.extend(details)
         except Exception:
@@ -216,7 +216,7 @@ import tempfile
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".config", "wsl-agent-sandbox")
-STATE_FILE = os.path.join(STATE_DIR, "seeded-services.json")
+SUMMARY_JSON = os.path.join(STATE_DIR, "context-summary.json")
 OVERRIDES_FILE = os.path.join(STATE_DIR, "active-overrides.env")
 AWS_CRED_FILE = os.path.join(HOME, ".aws", "credentials")
 AWS_CONF_FILE = os.path.join(HOME, ".aws", "config")
@@ -224,11 +224,11 @@ AWS_CONF_FILE = os.path.join(HOME, ".aws", "config")
 
 def load_aws_profiles():
     profiles = []
-    if os.path.isfile(STATE_FILE):
+    if os.path.isfile(SUMMARY_JSON):
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
+            with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
                 st = json.load(f)
-            aws = (st.get("services") or {}).get("aws") or {}
+            aws = ((st.get("seededServices") or {}).get("aws")) or {}
             for p in aws.get("profiles") or []:
                 if p and p not in profiles:
                     profiles.append(p)
@@ -302,11 +302,11 @@ def get_active_aws_profile():
     env_prof = os.environ.get("AWS_PROFILE", "").strip()
     if env_prof:
         return env_prof
-    if os.path.isfile(STATE_FILE):
+    if os.path.isfile(SUMMARY_JSON):
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
+            with open(SUMMARY_JSON, "r", encoding="utf-8") as f:
                 st = json.load(f)
-            aws = (st.get("services") or {}).get("aws") or {}
+            aws = ((st.get("seededServices") or {}).get("aws")) or {}
             def_prof = str(aws.get("defaultProfile") or "").strip()
             if def_prof:
                 return def_prof
@@ -1098,7 +1098,7 @@ def write_owned_file(path, content, uid, gid, mode=0o644, dir_mode=0o755, root_L
         raise
 
 
-def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin"):
+def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin", state_file_override=""):
     with open(policy_path, "r", encoding="utf-8") as f:
         policy = json.load(f)
 
@@ -1112,12 +1112,14 @@ def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin"):
         return
 
     state_dir = os.path.join(agent_home, ".config", "wsl-agent-sandbox")
-    state_file = os.path.join(state_dir, "seeded-services.json")
+    state_file = state_file_override or os.environ.get("BOX_SECRETS_STATE_FILE", "/etc/wsl-agent-sandbox/seeded-services.json")
     seeded_state = {"services": {}}
-    raw_state = read_owned_file_nofollow(state_file, root_Limit=agent_home)
-    if raw_state is not None:
+    if os.path.islink(state_file):
+        raise ValueError(f"Refusing symlink at authoritative state file: {state_file}")
+    if os.path.isfile(state_file):
         try:
-            seeded_state = json.loads(raw_state)
+            with open(state_file, "r", encoding="utf-8") as f:
+                seeded_state = json.load(f)
         except Exception:
             seeded_state = {"services": {}}
 

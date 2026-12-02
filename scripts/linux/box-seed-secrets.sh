@@ -73,7 +73,8 @@ STATE_DIR = os.path.join(AGENT_HOME, ".config", "wsl-agent-sandbox")
 KEYS_DIR = os.path.join(STATE_DIR, "keys")
 ENV_D_DIR = os.path.join(STATE_DIR, "env.d")
 SECRETS_ENV_FILE = os.path.join(STATE_DIR, "secrets.env")
-STATE_FILE = os.path.join(STATE_DIR, "seeded-services.json")
+STATE_FILE = os.environ.get("BOX_SECRETS_STATE_FILE", "/etc/wsl-agent-sandbox/seeded-services.json")
+LEGACY_AGENT_STATE_FILE = os.path.join(STATE_DIR, "seeded-services.json")
 PROFILE_SNIPPET = "/etc/profile.d/99-agent-box.sh"
 
 SECRET_STRINGS = set()
@@ -313,6 +314,142 @@ def remove_file_quiet(path):
     except OSError:
         pass
 
+
+def remove_agent_file_quiet(path):
+    """Unlink a regular file inside AGENT_HOME using O_NOFOLLOW | O_DIRECTORY dirfd traversal."""
+    if not _is_under_agent_home(path):
+        raise ValueError(f"Refusing to remove path outside {AGENT_HOME}: {path}")
+    parts = _split_agent_rel_parts(path)
+    if not parts:
+        raise ValueError(f"Refusing to remove {AGENT_HOME}: {path}")
+    parent = posixpath.dirname(posixpath.normpath(path))
+    leaf = parts[-1]
+    try:
+        parent_fd = open_agent_dir_fd(parent, create=False)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            st = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing to unlink symlink or directory at {path}")
+        os.unlink(leaf, dir_fd=parent_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(parent_fd)
+
+
+def read_root_file_nofollow(path, max_bytes=1048576):
+    """Read a UTF-8 regular root-owned file without following symlinks on parent or leaf."""
+    norm = posixpath.normpath(path)
+    parent = posixpath.dirname(norm)
+    leaf = posixpath.basename(norm)
+    if not leaf:
+        raise ValueError(f"Invalid root file path: {path}")
+    if os.path.islink(parent):
+        raise ValueError(f"Refusing symlink parent directory at {parent}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(norm, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink at {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file at {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Refusing oversized file ({st.st_size} bytes) at {path}")
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            raw = f.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"Refusing oversized file at {path}")
+        return raw.decode("utf-8")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def write_root_file(path, data, mode=0o600, dir_mode=0o755):
+    """Atomically write a root-owned regular file without following symlinks at parent or target."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    norm = posixpath.normpath(path)
+    parent = posixpath.dirname(norm)
+    leaf = posixpath.basename(norm)
+    if not leaf:
+        raise ValueError(f"Invalid root file path: {path}")
+    if os.path.islink(parent):
+        raise ValueError(f"Refusing symlink parent directory at {parent}")
+    os.makedirs(parent, mode=dir_mode, exist_ok=True)
+    if os.path.islink(parent):
+        raise ValueError(f"Refusing symlink parent directory at {parent}")
+    try:
+        st = os.lstat(norm)
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing symlink or directory at {path}")
+    except FileNotFoundError:
+        pass
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(parent, dir_flags)
+    fd = None
+    tmp_name = None
+    try:
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for attempt in range(16):
+            candidate = f".box-root-{os.getpid()}-{attempt}-{int(time.time() * 1000000)}.tmp"
+            try:
+                fd = os.open(candidate, open_flags, mode, dir_fd=parent_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None:
+            raise RuntimeError(f"Failed creating unique temp file under {parent}")
+
+        try:
+            os.fchmod(fd, mode)
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            with os.fdopen(fd, "wb") as f:
+                fd = None
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+    finally:
+        os.close(parent_fd)
+
+
+def remove_legacy_agent_state_quiet():
+    """Remove legacy agent-owned seeded-services.json if present as a regular file."""
+    try:
+        remove_agent_file_quiet(LEGACY_AGENT_STATE_FILE)
+    except ValueError:
+        pass
+
 def ensure_profile_hook():
     if not os.path.isfile(PROFILE_SNIPPET):
         return
@@ -362,7 +499,7 @@ def run_as_agent(cmd, input_text=None, extra_env=None, check=True):
     return res
 
 def load_state():
-    raw = read_agent_file_nofollow(STATE_FILE)
+    raw = read_root_file_nofollow(STATE_FILE)
     if raw is not None:
         try:
             data = json.loads(raw)
@@ -374,7 +511,8 @@ def load_state():
 
 def save_state(state):
     state["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    write_agent_file(STATE_FILE, json.dumps(state, indent=2) + "\n", mode=0o600, dir_mode=0o700)
+    write_root_file(STATE_FILE, json.dumps(state, indent=2) + "\n", mode=0o600, dir_mode=0o755)
+    remove_legacy_agent_state_quiet()
 
 def write_service_env(service_name, env_dict):
     ensure_agent_dir(ENV_D_DIR, mode=0o700)
@@ -748,6 +886,13 @@ def clear_aws(prev_meta):
     write_service_env("aws", {})
     clear_overrides_section("aws")
 
+def _gcloud_config_path(configs_dir, cfg_name):
+    """Build a safe gcloud configuration file path without path separators or parent traversal."""
+    if not isinstance(cfg_name, str) or not cfg_name or "/" in cfg_name or "\\" in cfg_name or ".." in cfg_name:
+        raise ValueError(f"Unsafe gcloud configuration name: {cfg_name!r}")
+    return os.path.join(configs_dir, f"config_{cfg_name}")
+
+
 def seed_gcloud(cfg, prev_meta):
     raw_projects = cfg.get("projects")
     if isinstance(raw_projects, list) and len(raw_projects) > 0:
@@ -874,12 +1019,12 @@ def seed_gcloud(cfg, prev_meta):
         old_key_paths = [prev_meta["keyPath"]]
     for old_kp in old_key_paths:
         if old_kp not in new_key_paths:
-            remove_file_quiet(old_kp)
+            remove_agent_file_quiet(old_kp)
 
     old_cfg_names = (prev_meta or {}).get("profiles", [])
     for old_cfg in old_cfg_names:
         if old_cfg not in new_cfg_names and old_cfg != "default":
-            remove_file_quiet(os.path.join(configs_dir, f"config_{old_cfg}"))
+            remove_agent_file_quiet(_gcloud_config_path(configs_dir, old_cfg))
 
     old_emails = (prev_meta or {}).get("clientEmails", [])
     if not old_emails and (prev_meta or {}).get("clientEmail"):
@@ -932,10 +1077,10 @@ def clear_gcloud(prev_meta):
             if em:
                 run_as_agent(["gcloud", "auth", "revoke", em, "--quiet"], check=False)
     for kp in key_paths:
-        remove_file_quiet(kp)
+        remove_agent_file_quiet(kp)
     for cfg_name in (prev_meta or {}).get("profiles", []):
         if cfg_name != "default":
-            remove_file_quiet(os.path.join(configs_dir, f"config_{cfg_name}"))
+            remove_agent_file_quiet(_gcloud_config_path(configs_dir, cfg_name))
     if read_agent_file_nofollow(os.path.join(gcloud_dir, "active_config")) is not None:
         write_agent_file(os.path.join(gcloud_dir, "active_config"), "default\n", mode=0o600, dir_mode=0o700)
     write_service_env("gcloud", {})
@@ -1889,8 +2034,8 @@ def seed_files(cfg, prev_meta):
     # Remove stale previously managed files no longer listed
     prev_paths = (prev_meta or {}).get("paths", [])
     for stale in prev_paths:
-        if stale not in managed_paths and stale.startswith(AGENT_HOME + "/"):
-            remove_file_quiet(stale)
+        if stale not in managed_paths:
+            remove_agent_file_quiet(stale)
 
     return {
         "paths": managed_paths,
@@ -1899,8 +2044,7 @@ def seed_files(cfg, prev_meta):
 
 def clear_files(prev_meta):
     for p in (prev_meta or {}).get("paths", []):
-        if p.startswith(AGENT_HOME + "/"):
-            remove_file_quiet(p)
+        remove_agent_file_quiet(p)
 
 SEEDERS = {
     "github": seed_github,
@@ -2285,6 +2429,7 @@ def revoke_services(targets, explicit_targets=False, clear_all=False, expired_mo
         save_state(state)
     else:
         remove_file_quiet(STATE_FILE)
+        remove_legacy_agent_state_quiet()
 
     if os.path.isfile("/usr/local/sbin/box-sync-context.py"):
         subprocess.run(["python3", "/usr/local/sbin/box-sync-context.py"], check=False)
@@ -2479,6 +2624,7 @@ if state_services:
     save_state(state)
 else:
     remove_file_quiet(STATE_FILE)
+    remove_legacy_agent_state_quiet()
 
 if os.path.isfile("/usr/local/sbin/box-sync-context.py"):
     subprocess.run(["python3", "/usr/local/sbin/box-sync-context.py"], check=False)

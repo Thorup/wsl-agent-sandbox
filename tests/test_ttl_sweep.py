@@ -64,7 +64,8 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
         ns["KEYS_DIR"] = self.keys_dir
         ns["ENV_D_DIR"] = self.env_d_dir
         ns["SECRETS_ENV_FILE"] = os.path.join(self.state_dir, "secrets.env")
-        ns["STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
+        ns["STATE_FILE"] = os.path.join(self.etc_dir, "seeded-services.json")
+        ns["LEGACY_AGENT_STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
         ns["PROXY_CFG_FILE"] = os.path.join(self.etc_dir, "credential-proxy.json")
         ns["SYSTEMD_UNIT_DIR"] = self.systemd_dir
         ns["SSH_AGENT_DIR"] = self.run_ssh_dir
@@ -287,7 +288,8 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         ns["KEYS_DIR"] = self.keys_dir
         ns["ENV_D_DIR"] = self.env_d_dir
         ns["SECRETS_ENV_FILE"] = os.path.join(self.state_dir, "secrets.env")
-        ns["STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
+        ns["STATE_FILE"] = os.path.join(self.etc_dir, "seeded-services.json")
+        ns["LEGACY_AGENT_STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
         ns["SSH_DIR"] = os.path.join(self.agent_home, ".ssh")
         ns["SSH_CONFIG_FILE"] = os.path.join(self.agent_home, ".ssh", "config")
         ns["GIT_USER_CONFIG_FILE"] = os.path.join(self.agent_home, ".gitconfig")
@@ -348,6 +350,118 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         # 3. Path traversal outside AGENT_HOME rejected
         with self.assertRaises(ValueError):
             ns["read_agent_file_nofollow"](os.path.join(self.agent_home, "..", "..", "etc", "wsl-agent-sandbox", "credential-proxy.json"))
+
+    def test_default_state_file_is_root_only_and_ignores_agent_tampering(self):
+        unconfigured_ns, _ = load_seed_secrets_namespace(self.policy_path, ["--status"])
+        self.assertEqual(unconfigured_ns["STATE_FILE"], "/etc/wsl-agent-sandbox/seeded-services.json")
+
+        ns = self._load_ns()
+        ns["PROXY_CFG_FILE"] = os.path.join(self.etc_dir, "credential-proxy.json")
+        ns["SYSTEMD_UNIT_DIR"] = os.path.join(self.etc_dir, "systemd")
+        ns["SSH_AGENT_DIR"] = os.path.join(self.tmp_dir.name, "run-ssh")
+        ns["SSH_AGENT_UPSTREAM_SOCK"] = os.path.join(ns["SSH_AGENT_DIR"], "upstream.sock")
+        ns["SSH_AGENT_STATE_FILE"] = os.path.join(ns["SSH_AGENT_DIR"], "root-keys.json")
+        ns["SSH_AGENT_ALLOWLIST_FILE"] = os.path.join(self.etc_dir, "ssh-agent-allowlist.json")
+        ns["SSH_AGENT_ENV_FILE"] = os.path.join(self.env_d_dir, "90-ssh-agent-proxy.env")
+        os.makedirs(ns["SYSTEMD_UNIT_DIR"], exist_ok=True)
+        os.makedirs(ns["SSH_AGENT_DIR"], exist_ok=True)
+
+        # Agent tampers with legacy ~/.config/wsl-agent-sandbox/seeded-services.json to forge
+        # a distant expiresAt and inject an out-of-home keyPath
+        forged_legacy = {
+            "updatedAt": "2099-01-01T00:00:00Z",
+            "services": {
+                "upcloud": {"expiresAt": "2099-01-01T00:00:00Z"},
+                "gcloud": {"keyPaths": [self.cred_proxy_path]},
+            },
+        }
+        with open(ns["LEGACY_AGENT_STATE_FILE"], "w", encoding="utf-8") as f:
+            json.dump(forged_legacy, f)
+
+        # Before authoritative root state exists, load_state() ignores forged agent file
+        self.assertEqual(ns["load_state"](), {"updatedAt": None, "services": {}})
+
+        # Authoritative root state marks upcloud expired and env active
+        with open(os.path.join(self.env_d_dir, "upcloud.env"), "w", encoding="utf-8") as f:
+            f.write('export UPCLOUD_TOKEN="ucat_expired"\n')
+        with open(os.path.join(self.env_d_dir, "env.env"), "w", encoding="utf-8") as f:
+            f.write('export ACTIVE_VAR="still_valid"\n')
+
+        auth_state = {
+            "updatedAt": "2020-01-01T00:00:00Z",
+            "services": {
+                "upcloud": {
+                    "updatedAt": "2020-01-01T00:00:00Z",
+                    "expiresAt": "2020-01-01T01:00:00Z",
+                },
+                "env": {
+                    "envVars": ["ACTIVE_VAR"],
+                    "updatedAt": "2020-01-01T00:00:00Z",
+                },
+            },
+        }
+        with mock.patch("os.chown", create=True), mock.patch("os.fchown", create=True):
+            ns["save_state"](auth_state)
+            self.assertEqual(os.stat(ns["STATE_FILE"]).st_mode & 0o777, 0o600)
+            self.assertFalse(os.path.lexists(ns["LEGACY_AGENT_STATE_FILE"]))
+
+            # Recreate forged legacy file before TTL sweep to prove sweep ignores it and cleans it up
+            with open(ns["LEGACY_AGENT_STATE_FILE"], "w", encoding="utf-8") as f:
+                json.dump(forged_legacy, f)
+
+            with mock.patch("subprocess.run"):
+                ns["sweep_expired_services"]()
+
+        self.assertFalse(os.path.exists(os.path.join(self.env_d_dir, "upcloud.env")))
+        self.assertTrue(os.path.exists(os.path.join(self.env_d_dir, "env.env")))
+        self.assertFalse(os.path.lexists(ns["LEGACY_AGENT_STATE_FILE"]))
+        with open(self.cred_proxy_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.secret_payload)
+
+    def test_pinned_unlinks_reject_out_of_home_and_symlinks(self):
+        ns = self._load_ns()
+        outside_target = os.path.join(self.etc_dir, "protected-target")
+        with open(outside_target, "w", encoding="utf-8") as f:
+            f.write("DO_NOT_DELETE\n")
+
+        with mock.patch("os.chown", create=True), mock.patch("os.fchown", create=True):
+            # 1. Direct out-of-home and traversal targets rejected by remove_agent_file_quiet
+            with self.assertRaises(ValueError):
+                ns["remove_agent_file_quiet"](outside_target)
+            with self.assertRaises(ValueError):
+                ns["remove_agent_file_quiet"](os.path.join(self.agent_home, "..", "etc", "wsl-agent-sandbox", "protected-target"))
+
+            # 2. Out-of-home gcloud.keyPaths, gcloud configs, and files.paths rejected
+            gcloud_cfg = {
+                "serviceAccountKeyJson": '{"type":"service_account","client_email":"sa@proj.iam.gserviceaccount.com"}',
+                "project": "proj",
+                "skipActivate": True,
+                "setApplicationDefaultCredentials": False,
+            }
+            with self.assertRaises(ValueError):
+                ns["seed_gcloud"](gcloud_cfg, {"keyPaths": [outside_target]})
+            with self.assertRaises(ValueError):
+                ns["clear_gcloud"]({"keyPaths": [outside_target]})
+            with self.assertRaises(ValueError):
+                ns["clear_gcloud"]({"profiles": ["../../../../etc/wsl-agent-sandbox/protected-target"]})
+            with self.assertRaises(ValueError):
+                ns["seed_files"]([], {"paths": [outside_target]})
+            with self.assertRaises(ValueError):
+                ns["clear_files"]({"paths": [outside_target]})
+
+            # 3. Symlinked managed files inside AGENT_HOME also rejected (never followed)
+            managed_sym = os.path.join(self.state_dir, "symlinked-file")
+            os.symlink(outside_target, managed_sym)
+            with self.assertRaises(ValueError):
+                ns["remove_agent_file_quiet"](managed_sym)
+            with self.assertRaises(ValueError):
+                ns["clear_files"]({"paths": [managed_sym]})
+            with self.assertRaises(ValueError):
+                ns["clear_gcloud"]({"keyPaths": [managed_sym]})
+
+        self.assertTrue(os.path.exists(outside_target))
+        with open(outside_target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "DO_NOT_DELETE\n")
 
 
 if __name__ == "__main__":
