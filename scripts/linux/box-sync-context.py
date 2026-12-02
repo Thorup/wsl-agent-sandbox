@@ -608,7 +608,10 @@ def build_context_summary(policy, seeded_state):
     seeded_summary = {}
     for svc_name in sorted(svcs.keys()):
         meta = svcs[svc_name] or {}
-        entry = {"updatedAt": meta.get("updatedAt", "")}
+        entry = {
+            "updatedAt": meta.get("updatedAt", ""),
+            "hasTtl": bool(meta.get("expiresAt")),
+        }
         if meta.get("expiresAt"):
             entry["expiresAt"] = meta["expiresAt"]
         if svc_name == "gcloud":
@@ -655,9 +658,13 @@ def build_context_summary(policy, seeded_state):
                     "hostname": p.get("hostname", "github.com"),
                     "user": p.get("user", ""),
                     "gitProtocol": p.get("gitProtocol", "https"),
+                    "proxyInject": bool(p.get("proxyInject", False)),
                 }
                 for p in (meta.get("profileDetails") or [])
             ]
+            entry["proxyInject"] = bool(meta.get("proxyInject")) or any(
+                p["proxyInject"] for p in entry["profiles"]
+            )
         elif svc_name == "kubectl":
             entry["mode"] = meta.get("mode", "kubeconfig")
             if meta.get("context"):
@@ -669,14 +676,26 @@ def build_context_summary(policy, seeded_state):
                 entry["server"] = meta["server"]
             if meta.get("projectKey"):
                 entry["projectKey"] = meta["projectKey"]
+            entry["proxyInject"] = bool(meta.get("proxyInject")) or str(meta.get("server") or "").startswith("http://127.0.0.1:")
         elif svc_name == "azureDevops":
             if meta.get("organization"):
                 entry["organization"] = meta["organization"]
             if meta.get("project"):
                 entry["project"] = meta["project"]
+        elif svc_name == "gemini":
+            env_list = meta.get("envVars") or []
+            entry["proxyInject"] = bool(meta.get("proxyInject")) or ("GOOGLE_GEMINI_BASE_URL" in env_list)
+        elif svc_name == "claude":
+            env_list = meta.get("envVars") or []
+            entry["proxyInject"] = bool(meta.get("proxyInject")) or ("ANTHROPIC_BASE_URL" in env_list)
         if meta.get("envVars"):
             entry["envVars"] = meta["envVars"]
         seeded_summary[svc_name] = entry
+
+    docker_def = docker_cfg.get("defaultLimits") or {}
+    docker_max = docker_cfg.get("maxLimits") or {}
+    res_cfg = policy.get("resources") or {}
+    pkgs_cfg = policy.get("packages") or {}
 
     return {
         "distroName": distro_name,
@@ -686,12 +705,35 @@ def build_context_summary(policy, seeded_state):
             "egressMode": net.get("egressMode", "open"),
             "allowedDomains": list(net.get("allowedDomains") or []),
             "allowedHostPorts": allowed_ports,
+            "blockedCidrs": list(net.get("blockedCidrs") or []),
+            "logDrops": bool(net.get("logDrops", True)),
         },
         "docker": {
             "enabled": bool(docker_cfg.get("enabled", True)),
             "allowBindPrefixes": bind_prefixes,
             "forceLoopbackPortBindings": bool(docker_cfg.get("forceLoopbackPortBindings", True)),
             "forceInternalNetwork": bool(docker_cfg.get("forceInternalNetwork", False)),
+            "allowBuildKit": bool(docker_cfg.get("allowBuildKit", True)),
+            "allowedRegistries": list(docker_cfg.get("allowedRegistries") or []),
+            "allowCapAdd": list(docker_cfg.get("allowCapAdd") or []),
+            "denyEndpoints": list(docker_cfg.get("denyEndpoints") or []),
+            "defaultLimits": {
+                k: docker_def[k] for k in ("memoryBytes", "nanoCpus", "pidsLimit") if docker_def.get(k) is not None
+            },
+            "maxLimits": {
+                k: docker_max[k] for k in ("memoryBytes", "nanoCpus", "pidsLimit") if docker_max.get(k) is not None
+            },
+            "tenantIsolation": bool(distro_name),
+        },
+        "resources": {
+            "memoryMax": res_cfg.get("memoryMax", ""),
+            "cpuQuota": res_cfg.get("cpuQuota", ""),
+            "tasksMax": res_cfg.get("tasksMax"),
+        },
+        "packages": {
+            "enabledTools": sorted(k for k, v in pkgs_cfg.items() if k.startswith("install") and bool(v)),
+            "disabledTools": sorted(k for k, v in pkgs_cfg.items() if k.startswith("install") and not bool(v)),
+            "apt": list(pkgs_cfg.get("apt") or []),
         },
         "sharedFolders": shared_folders,
         "seededServices": seeded_summary,
@@ -730,8 +772,24 @@ def render_context_markdown(summary):
             bind_clause = f"Bind mounts (`-v` / `--mount`) are **only allowed inside {prefixes}**."
         else:
             bind_clause = "Bind mounts (`-v` / `--mount`) are **denied by policy** (`allowBindPrefixes` is empty)."
+        extra_docker = []
+        if docker.get("allowedRegistries"):
+            extra_docker.append("allowed registries: " + ", ".join(f"`{r}`" for r in docker["allowedRegistries"]))
+        if not docker.get("allowBuildKit", True) or docker.get("forceInternalNetwork") or docker.get("allowedRegistries"):
+            extra_docker.append("BuildKit disabled")
+        if docker.get("forceInternalNetwork"):
+            extra_docker.append("internal/isolated container networking forced")
+        if docker.get("allowCapAdd"):
+            extra_docker.append("allowCapAdd: " + ", ".join(f"`{c}`" for c in docker["allowCapAdd"]))
+        if docker.get("tenantIsolation"):
+            extra_docker.append("per-distro tenant isolation active (including `/images/*` export/delete/prune)")
+        max_lim = docker.get("maxLimits") or {}
+        if max_lim:
+            lim_parts = [f"{k}=`{v}`" for k, v in max_lim.items()]
+            extra_docker.append("maxLimits: " + ", ".join(lim_parts))
+        extra_clause = f" ({'; '.join(extra_docker)})." if extra_docker else ""
         lines.append(
-            f"- **Docker (`docker-policy-proxy`)**: Enabled via `/var/run/docker.sock`. {bind_clause} `--privileged`, `--network=host`, `--pid=host`, `--ipc=host`, `cap-add`, and non-loopback port bindings (`-p 0.0.0.0:...`) are blocked (use `-p 127.0.0.1:<host>:<container>` or `-p <host>:<container>`)."
+            f"- **Docker (`docker-policy-proxy`)**: Enabled via `/var/run/docker.sock`. {bind_clause} `--privileged`, `--network=host`, `--pid=host`, `--ipc=host`, non-allowed `cap-add`, and non-loopback port bindings (`-p 0.0.0.0:...`) are blocked (use `-p 127.0.0.1:<host>:<container>` or `-p <host>:<container>`).{extra_clause}"
         )
     else:
         lines.append("- **Docker**: Disabled by policy (`docker.enabled=false`).")
@@ -760,6 +818,26 @@ def render_context_markdown(summary):
         egress_clause = 'Outbound internet egress is `"open"`.'
 
     lines.append(f"- **Network**: {host_lan_clause} {egress_clause}")
+
+    res_cfg = summary.get("resources") or {}
+    res_parts = []
+    if res_cfg.get("memoryMax"):
+        res_parts.append(f"memoryMax=`{res_cfg['memoryMax']}`")
+    if res_cfg.get("cpuQuota"):
+        res_parts.append(f"cpuQuota=`{res_cfg['cpuQuota']}`")
+    if res_cfg.get("tasksMax") is not None:
+        res_parts.append(f"tasksMax=`{res_cfg['tasksMax']}`")
+    if res_parts:
+        lines.append(f"- **Resources (systemd slice)**: {', '.join(res_parts)}.")
+
+    pkgs_cfg = summary.get("packages") or {}
+    enabled_tools = pkgs_cfg.get("enabledTools") or []
+    disabled_tools = pkgs_cfg.get("disabledTools") or []
+    if enabled_tools or disabled_tools:
+        enabled_str = ", ".join(f"`{t}`" for t in enabled_tools) if enabled_tools else "`(none)`"
+        lines.append(
+            f"- **Opt-In Toolchains (`packages`)**: Enabled: {enabled_str}; {len(disabled_tools)} opt-in `install*` flag(s) disabled (`box-context --json` for full list)."
+        )
 
     lines.append("")
     lines.append("## 2. Seeded Cloud, Git & CLI Credentials")
@@ -816,7 +894,15 @@ def render_context_markdown(summary):
             lines.append(f"- **Remote SSH (`ssh`)**: Configured host aliases: {hosts or '(default key)'}.")
         for other in ("azure", "azureDevops", "kubectl", "jira", "upcloud", "gemini", "claude", "env", "files"):
             if other in svcs:
-                lines.append(f"- **`{other}`**: Seeded and active.")
+                s_meta = svcs[other] or {}
+                flags = []
+                if s_meta.get("proxyInject"):
+                    flags.append("`proxyInject`")
+                if s_meta.get("expiresAt"):
+                    flags.append(f"TTL until `{s_meta['expiresAt']}`")
+                else:
+                    flags.append("no TTL")
+                lines.append(f"- **`{other}`**: Seeded and active ({', '.join(flags)}).")
 
     lines.append("")
     lines.append("> **Tip**: For detailed multi-cloud switching workflows and sandbox troubleshooting, load the **`wsl-agent-sandbox`** skill (`~/.gemini/skills/wsl-agent-sandbox/SKILL.md` / `~/.claude/skills/wsl-agent-sandbox/SKILL.md`).")
