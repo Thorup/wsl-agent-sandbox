@@ -117,8 +117,13 @@ class TestBoxSyncContext(unittest.TestCase):
                 },
             },
         }
-        with open(os.path.join(self.state_dir, "seeded-services.json"), "w", encoding="utf-8") as f:
+        self.etc_state_dir = os.path.join(self.root, "etc", "wsl-agent-sandbox")
+        os.makedirs(self.etc_state_dir, exist_ok=True)
+        self.root_state_file = os.path.join(self.etc_state_dir, "seeded-services.json")
+        with open(self.root_state_file, "w", encoding="utf-8") as f:
             json.dump(self.seeded_state, f)
+        self._prev_state_env = os.environ.get("BOX_SECRETS_STATE_FILE")
+        os.environ["BOX_SECRETS_STATE_FILE"] = self.root_state_file
         with open(os.path.join(self.state_dir, "github-profiles.json"), "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -150,6 +155,10 @@ class TestBoxSyncContext(unittest.TestCase):
             )
 
     def tearDown(self):
+        if self._prev_state_env is None:
+            os.environ.pop("BOX_SECRETS_STATE_FILE", None)
+        else:
+            os.environ["BOX_SECRETS_STATE_FILE"] = self._prev_state_env
         self.tmp_dir.cleanup()
 
     def test_sync_generates_instructions_skills_and_preserves_custom_markdown(self):
@@ -497,13 +506,66 @@ class TestBoxSyncContext(unittest.TestCase):
         with open(outside_secret, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "TOP_SECRET_DATA\n")
 
-        # 3. Symlinked seeded-services.json -> outside secret file must also fail closed
+        # 3. Symlinked or tampered legacy agent seeded-services.json is ignored;
+        # symlinked authoritative root state file must fail closed
         os.unlink(sym_md)
-        state_file = os.path.join(self.state_dir, "seeded-services.json")
-        os.unlink(state_file)
-        os.symlink(outside_secret, state_file)
+        legacy_state_file = os.path.join(self.state_dir, "seeded-services.json")
+        os.symlink(outside_secret, legacy_state_file)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        os.unlink(self.root_state_file)
+        os.symlink(outside_secret, self.root_state_file)
         with self.assertRaises(ValueError):
             box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+    def test_ignores_legacy_agent_state_and_use_helpers_read_context_summary(self):
+        legacy_state_file = os.path.join(self.state_dir, "seeded-services.json")
+        with open(legacy_state_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "updatedAt": "2099-01-01T00:00:00Z",
+                    "services": {
+                        "gcloud": {
+                            "defaultProject": "evil-project",
+                            "projects": [{"name": "evil", "project": "evil-project", "configuration": "default"}],
+                        },
+                        "aws": {"defaultProfile": "evil-aws", "profiles": ["evil-aws"]},
+                    },
+                },
+                f,
+            )
+
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        summary_path = os.path.join(self.state_dir, "context-summary.json")
+        with open(summary_path, "r", encoding="utf-8") as f:
+            summary = json.load(f)
+        self.assertEqual(summary["seededServices"]["gcloud"]["defaultProject"], "project-a")
+        self.assertNotIn("evil", [p["name"] for p in summary["seededServices"]["gcloud"]["projects"]])
+
+        # Even if root-only seeded-services.json is inaccessible to agent, use-* helpers still work via context-summary.json
+        os.unlink(self.root_state_file)
+        env = os.environ.copy()
+        env["HOME"] = self.agent_home
+        env["USERPROFILE"] = self.agent_home
+
+        res_gc = subprocess.run(
+            [sys.executable, os.path.join(self.bin_dir, "use-gcloud"), "project-b"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Activated 'project-b'", res_gc.stdout)
+
+        res_aws = subprocess.run(
+            [sys.executable, os.path.join(self.bin_dir, "use-aws"), "staging"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Activated AWS profile 'staging'", res_aws.stdout)
 
 
 if __name__ == "__main__":
