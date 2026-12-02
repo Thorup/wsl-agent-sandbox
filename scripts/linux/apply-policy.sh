@@ -435,6 +435,9 @@ else:
 
   if pidof systemd >/dev/null 2>&1; then
     systemctl daemon-reload
+    if [[ -f /etc/systemd/system/box-ttl-sweep.service ]]; then
+      systemctl enable box-ttl-sweep.service >/dev/null 2>&1 || true
+    fi
     if [[ "${EGRESS_MODE}" == "allowlist" ]] && [[ -f /etc/systemd/system/egress-proxy.service ]]; then
       ensure_egress_proxy_port clear-squatters "${EGRESS_PORT}"
       systemctl enable egress-proxy.service >/dev/null 2>&1 || true

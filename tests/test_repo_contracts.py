@@ -204,6 +204,38 @@ class TestRepoContracts(unittest.TestCase):
                             f"{os.path.basename(unit_path)} uses bare ReadWritePaths={rw} under ProtectSystem=strict without RuntimeDirectory= or '-' prefix"
                         )
 
+    def test_boot_ttl_sweep_unit_decoupled_from_hardening(self):
+        with open(os.path.join(REPO_ROOT, "scripts", "linux", "box-hardening.sh"), encoding="utf-8") as f:
+            hardening_sh = f.read()
+        self.assertNotIn("--sweep-expired", hardening_sh)
+
+        unit_path = os.path.join(REPO_ROOT, "systemd", "box-ttl-sweep.service")
+        self.assertTrue(os.path.isfile(unit_path), "Missing systemd/box-ttl-sweep.service")
+        with open(unit_path, "rb") as f:
+            raw_bytes = f.read()
+        self.assertNotIn(b"\r\n", raw_bytes, "systemd/box-ttl-sweep.service must use LF line endings")
+
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(raw_bytes.decode("utf-8"))
+        after_tokens = parser.get("Unit", "After", fallback="").split()
+        before_tokens = parser.get("Unit", "Before", fallback="").split()
+        self.assertIn("box-hardening.service", after_tokens)
+        self.assertNotIn("multi-user.target", after_tokens)
+        self.assertNotIn("systemd-user-sessions.service", before_tokens)
+        self.assertNotIn("box-hardening.service", before_tokens)
+        self.assertEqual(
+            parser.get("Service", "ExecStart", fallback="").strip(),
+            "/usr/local/sbin/box-seed-secrets.sh --sweep-expired",
+        )
+
+        for rel_path in (
+            "box.ps1",
+            os.path.join("scripts", "linux", "provision.sh"),
+            os.path.join("scripts", "linux", "apply-policy.sh"),
+        ):
+            with open(os.path.join(REPO_ROOT, rel_path), encoding="utf-8") as f:
+                self.assertIn("box-ttl-sweep.service", f.read(), f"Expected box-ttl-sweep.service in {rel_path}")
+
     def test_docker_policy_compiler_matches_go_struct(self):
         with open(os.path.join(REPO_ROOT, "scripts", "linux", "box-hardening.sh"), encoding="utf-8") as f:
             hardening_sh = f.read()

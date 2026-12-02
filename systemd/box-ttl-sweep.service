@@ -1,0 +1,14 @@
+[Unit]
+Description=wsl-agent-sandbox Boot-Time Expired Secrets TTL Sweep
+ConditionFileIsExecutable=/usr/local/sbin/box-seed-secrets.sh
+After=box-hardening.service credential-proxy.service ssh-agent-proxy.service systemd-user-sessions.service
+Wants=box-hardening.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/box-seed-secrets.sh --sweep-expired
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

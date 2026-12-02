@@ -251,10 +251,19 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
         self.assertIn(["systemctl", "disable", "--now", "wsl-box-ttl-github.timer"], systemctl_calls)
         self.assertIn(["systemctl", "daemon-reload"], systemctl_calls)
 
-    def test_box_hardening_runs_sweep_expired_on_boot(self):
+    def test_boot_ttl_sweep_decoupled_from_box_hardening(self):
         with open(HARDENING_SCRIPT_PATH, "r", encoding="utf-8") as f:
             hardening = f.read()
-        self.assertIn("/usr/local/sbin/box-seed-secrets.sh --sweep-expired", hardening)
+        self.assertNotIn("--sweep-expired", hardening)
+
+        unit_path = os.path.join(REPO_ROOT, "systemd", "box-ttl-sweep.service")
+        self.assertTrue(os.path.isfile(unit_path), "Missing systemd/box-ttl-sweep.service")
+        with open(unit_path, "r", encoding="utf-8") as f:
+            unit_text = f.read()
+        self.assertIn("/usr/local/sbin/box-seed-secrets.sh --sweep-expired", unit_text)
+        self.assertIn("After=box-hardening.service", unit_text)
+        self.assertNotIn("Before=box-hardening.service", unit_text)
+        self.assertNotIn("Before=systemd-user-sessions.service", unit_text)
 
 
 @unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/dirfd semantics required")
