@@ -241,6 +241,12 @@ enforce_sudo_hardening() {
 # Re-enforce sudo/sudo-rs hardening after all apt-get and tool installations
 enforce_sudo_hardening
 
+# Disable and mask systemd-resolved so the sandbox does not contend with sibling WSL distros on 127.0.0.53/54:53
+for unit in systemd-resolved.service systemd-resolved-monitor.socket systemd-resolved-varlink.socket; do
+  systemctl disable "${unit}" >/dev/null 2>&1 || true
+  systemctl mask "${unit}" >/dev/null 2>&1 || ln -sf /dev/null "/etc/systemd/system/${unit}"
+done
+
 # Enable systemd services (active after WSL restart with systemd=true)
 chmod 0755 /usr/local/sbin/box-hardening.sh
 chmod 0644 /etc/systemd/system/box-hardening.service /etc/systemd/system/box-ttl-sweep.service /etc/systemd/system/docker-policy-proxy.service

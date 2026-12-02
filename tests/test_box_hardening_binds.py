@@ -205,11 +205,14 @@ class TestBoxHardeningBinds(unittest.TestCase):
             priv = os.path.join(tmpdir, "priv-resolv.conf")
             tgt = os.path.join(tmpdir, "etc-resolv.conf")
 
-            # 1. DNS tunneling present in private /mnt/wsl/resolv.conf -> writes fixed 10.255.255.254
+            # 1. DNS tunneling present in private /mnt/wsl/resolv.conf -> writes fixed 10.255.255.254 and preserves valid search domain
             with open(priv, "w", encoding="utf-8") as f:
                 f.write("nameserver 10.255.255.254\nsearch corp.example\n")
             out = build_fn(priv, tgt, has_loopback0=False)
-            self.assertEqual(out, "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n")
+            self.assertEqual(
+                out,
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\nsearch corp.example\n",
+            )
 
             # 2. Non-tunneling NAT mode -> copies nameservers from private resolv.conf
             with open(priv, "w", encoding="utf-8") as f:
@@ -220,13 +223,28 @@ class TestBoxHardeningBinds(unittest.TestCase):
                 "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 172.24.160.1\nnameserver 172.24.160.2\n",
             )
 
-            # 3. Mirrored mode (loopback0) always uses 10.255.255.254
+            # 3. Mirrored mode with dnsTunneling=false (explicit non-tunneling nameservers in priv) -> preserves them instead of forcing 10.255.255.254
             self.assertEqual(
                 build_fn(priv, tgt, has_loopback0=True),
-                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n",
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 172.24.160.1\nnameserver 172.24.160.2\n",
             )
 
-            # 4. After reboot with generateResolvConf=false (private file absent): preserves valid regular target or defaults to 10.255.255.254
+            # 4. Preserves validated VPN search domains + safe options while stripping unsafe tokens
+            with open(priv, "w", encoding="utf-8") as f:
+                f.write(
+                    "nameserver 10.255.255.254\n"
+                    "search corp.local internal.example bad/token ../evil\n"
+                    "options timeout:2 attempts:2 badopt:999 edns0\n"
+                )
+            self.assertEqual(
+                build_fn(priv, tgt, has_loopback0=True),
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\n"
+                "nameserver 10.255.255.254\n"
+                "search corp.local internal.example\n"
+                "options timeout:2 attempts:2 edns0\n",
+            )
+
+            # 5. After reboot with generateResolvConf=false (private file absent): preserves valid regular target or defaults to 10.255.255.254
             os.unlink(priv)
             with open(tgt, "w", encoding="utf-8") as f:
                 f.write("nameserver 172.24.160.1\n")
@@ -238,7 +256,7 @@ class TestBoxHardeningBinds(unittest.TestCase):
                 f.write("nameserver 192.0.2.99\n")
             os.symlink(secret_target, tgt)
             self.assertEqual(
-                build_fn(priv, tgt, has_loopback0=False),
+                build_fn(priv, tgt, has_loopback0=True),
                 "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n",
             )
 

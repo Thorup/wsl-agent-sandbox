@@ -217,44 +217,114 @@ def is_mountpoint(path):
 bind_mappings = []
 docker_cfg = policy.get("docker", {})
 
-def parse_resolv_nameservers_text(text):
-    """Extract unique valid nameserver IPs from resolv.conf text preserving order."""
-    out = []
-    seen = set()
-    for line in (text or "").splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 2 and parts[0] == "nameserver":
+_RESOLV_DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+_RESOLV_SIMPLE_OPTIONS = frozenset({
+    "edns0",
+    "single-request",
+    "single-request-reopen",
+    "use-vc",
+    "trust-ad",
+    "rotate",
+})
+_RESOLV_INT_OPTIONS = {
+    "ndots": (1, 15),
+    "timeout": (1, 30),
+    "attempts": (1, 5),
+}
+
+def _is_valid_resolv_option(tok):
+    low = (tok or "").strip().lower()
+    if not low:
+        return False
+    if low in _RESOLV_SIMPLE_OPTIONS:
+        return True
+    if ":" in low:
+        k, v = low.split(":", 1)
+        if k in _RESOLV_INT_OPTIONS and v.isdigit():
+            lo, hi = _RESOLV_INT_OPTIONS[k]
+            return lo <= int(v) <= hi
+    return False
+
+def parse_resolv_directives_text(text):
+    """Extract validated nameserver IPs, search domains, and safe options from resolv.conf text."""
+    nameservers, seen_ns = [], set()
+    search, seen_search = [], set()
+    options, seen_opts = [], set()
+    search_total_len = 0
+    for raw_line in (text or "").splitlines():
+        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        key = parts[0].lower()
+        if key == "nameserver" and len(parts) >= 2:
             addr = parts[1].split("%")[0]
             try:
                 ip_str = str(ipaddress.ip_address(addr))
             except ValueError:
                 continue
-            if ip_str not in seen:
-                seen.add(ip_str)
-                out.append(ip_str)
-    return out
+            if ip_str not in seen_ns:
+                seen_ns.add(ip_str)
+                nameservers.append(ip_str)
+        elif key in ("search", "domain") and len(parts) >= 2:
+            tokens = parts[1:2] if key == "domain" else parts[1:]
+            for dom in tokens:
+                dom_clean = dom.strip()
+                dom_key = dom_clean.rstrip(".").lower()
+                if (
+                    dom_key
+                    and len(dom_clean) <= 253
+                    and _RESOLV_DOMAIN_RE.match(dom_clean)
+                    and dom_key not in seen_search
+                    and len(search) < 6
+                    and search_total_len + len(dom_clean) + 1 <= 255
+                ):
+                    seen_search.add(dom_key)
+                    search.append(dom_clean)
+                    search_total_len += len(dom_clean) + 1
+        elif key == "options" and len(parts) >= 2:
+            for opt in parts[1:]:
+                opt_low = opt.strip().lower()
+                if _is_valid_resolv_option(opt_low) and opt_low not in seen_opts:
+                    seen_opts.add(opt_low)
+                    options.append(opt_low)
+    return {"nameservers": nameservers, "search": search, "options": options}
 
-def _read_regular_resolv_nameservers(path):
+def parse_resolv_nameservers_text(text):
+    """Extract unique valid nameserver IPs from resolv.conf text preserving order."""
+    return parse_resolv_directives_text(text)["nameservers"]
+
+def _read_regular_resolv_directives(path):
     if not path or os.path.islink(path) or not os.path.isfile(path):
-        return []
+        return {"nameservers": [], "search": [], "options": []}
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return parse_resolv_nameservers_text(f.read())
+            return parse_resolv_directives_text(f.read())
     except OSError:
-        return []
+        return {"nameservers": [], "search": [], "options": []}
+
+def _read_regular_resolv_nameservers(path):
+    return _read_regular_resolv_directives(path)["nameservers"]
 
 def build_resolv_conf_content(private_resolv_path, target_resolv_path, has_loopback0=False):
-    """Build static regular /etc/resolv.conf content resilient to host network changes."""
-    private_ns = _read_regular_resolv_nameservers(private_resolv_path)
-    if private_ns:
-        chosen = ["10.255.255.254"] if ("10.255.255.254" in private_ns or has_loopback0) else private_ns
+    """Build static regular /etc/resolv.conf content resilient to host network & VPN changes."""
+    _ = has_loopback0  # Preserved for caller compatibility; dnsTunneling=false in mirrored mode uses explicit nameservers.
+    private_dir = _read_regular_resolv_directives(private_resolv_path)
+    source = private_dir if private_dir["nameservers"] else _read_regular_resolv_directives(target_resolv_path)
+    ns_list = source["nameservers"]
+    if "10.255.255.254" in ns_list or not ns_list:
+        chosen = ["10.255.255.254"]
     else:
-        target_ns = _read_regular_resolv_nameservers(target_resolv_path)
-        if target_ns:
-            chosen = ["10.255.255.254"] if ("10.255.255.254" in target_ns or has_loopback0) else target_ns
-        else:
-            chosen = ["10.255.255.254"]
-    return "# Managed by wsl-agent-sandbox (box-hardening.sh)\n" + "".join(f"nameserver {ip}\n" for ip in chosen)
+        chosen = ns_list
+    lines = ["# Managed by wsl-agent-sandbox (box-hardening.sh)"]
+    lines.extend(f"nameserver {ip}" for ip in chosen)
+    if source["search"]:
+        lines.append("search " + " ".join(source["search"]))
+    if source["options"]:
+        lines.append("options " + " ".join(source["options"]))
+    return "\n".join(lines) + "\n"
 
 def sync_resolv_conf(target_path, private_resolv_path, has_loopback0=False, chattr_bin="chattr"):
     """Ensure target_path (/etc/resolv.conf) is a root-owned 0644 regular file (not symlink/bind)."""
