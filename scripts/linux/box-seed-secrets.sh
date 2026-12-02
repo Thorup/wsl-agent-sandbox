@@ -729,6 +729,7 @@ def seed_github(cfg, prev_meta):
         else:
             remove_file_quiet(hosts_file)
 
+    kept_git_hosts = {hostname} if (setup_git and not proxy_url) else set()
     if setup_git and not proxy_url and shutil.which("gh"):
         run_as_agent(["gh", "auth", "setup-git", "--hostname", hostname])
 
@@ -746,6 +747,10 @@ def seed_github(cfg, prev_meta):
     clear_overrides_section("github")
 
     managed_hosts = sorted(set((prev_meta or {}).get("hosts", [])).union(new_hosts))
+    stale_git_hosts = set(managed_hosts) - kept_git_hosts
+    if stale_git_hosts:
+        unset_gh_git_credential_helpers(stale_git_hosts)
+
     return {
         "hosts": managed_hosts,
         "profiles": new_prof_names,
@@ -754,6 +759,82 @@ def seed_github(cfg, prev_meta):
         "envVars": written_keys,
         "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+
+
+def unset_gh_git_credential_helpers(hosts):
+    """Remove gh auth git-credential helper entries for the given hosts from ~/.gitconfig without following symlinks."""
+    target_urls = {f"https://{h.strip().lower()}" for h in (hosts or []) if isinstance(h, str) and h.strip()}
+    if not target_urls:
+        return
+    existing = read_agent_file_nofollow(GIT_USER_CONFIG_FILE)
+    if existing is None:
+        return
+
+    sections = []
+    cur_header = None
+    cur_lines = []
+    for line in existing.splitlines():
+        if re.match(r"^\s*\[[^\]]+\]\s*(?:[#;].*)?$", line):
+            sections.append((cur_header, cur_lines))
+            cur_header = line
+            cur_lines = []
+        else:
+            cur_lines.append(line)
+    sections.append((cur_header, cur_lines))
+
+    changed = False
+    new_sections = []
+    for header, body_lines in sections:
+        if header is None:
+            if any(ln.strip() for ln in body_lines):
+                new_sections.append((None, body_lines))
+            continue
+
+        sec_match = re.match(r'^\s*\[\s*credential\s+"([^"]+)"\s*\]\s*(?:[#;].*)?$', header, re.IGNORECASE)
+        if not sec_match or sec_match.group(1).strip().lower().rstrip("/") not in target_urls:
+            new_sections.append((header, body_lines))
+            continue
+
+        has_gh_helper = any(
+            (m := re.match(r"^\s*helper\s*=\s*(.*)$", ln)) and "gh auth git-credential" in m.group(1)
+            for ln in body_lines
+        )
+        if not has_gh_helper:
+            new_sections.append((header, body_lines))
+            continue
+
+        changed = True
+        kept_body = []
+        for ln in body_lines:
+            hm = re.match(r"^\s*helper\s*=\s*(.*)$", ln)
+            if hm:
+                val = hm.group(1).strip()
+                if "gh auth git-credential" in val or val == "":
+                    continue
+            kept_body.append(ln)
+
+        if any(ln.strip() and not ln.lstrip().startswith(("#", ";")) for ln in kept_body):
+            new_sections.append((header, kept_body))
+
+    if not changed:
+        return
+
+    out_chunks = []
+    for header, body_lines in new_sections:
+        if header is not None:
+            chunk_lines = [header] + body_lines
+        else:
+            chunk_lines = list(body_lines)
+        while chunk_lines and not chunk_lines[-1].strip():
+            chunk_lines.pop()
+        if chunk_lines:
+            out_chunks.append("\n".join(chunk_lines))
+
+    if out_chunks:
+        write_agent_file(GIT_USER_CONFIG_FILE, "\n\n".join(out_chunks) + "\n", mode=0o644, dir_mode=0o755)
+    else:
+        remove_file_quiet(GIT_USER_CONFIG_FILE)
+
 
 def clear_github(prev_meta):
     hosts_file = os.path.join(AGENT_HOME, ".config", "gh", "hosts.yml")
@@ -769,6 +850,7 @@ def clear_github(prev_meta):
             write_agent_file(hosts_file, rendered, mode=0o600, dir_mode=0o700)
         else:
             remove_file_quiet(hosts_file)
+    unset_gh_git_credential_helpers(hosts_to_remove)
     remove_file_quiet(os.path.join(STATE_DIR, "github-profiles.json"))
     write_service_env("github", {})
     clear_overrides_section("github")
