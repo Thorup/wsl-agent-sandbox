@@ -880,9 +880,43 @@ try {
         Assert-Throws "Hook does not bypass option-injection leading '-' target" {
             Resolve-VaultSecretUri -Uri 'bw://--raw' -BaseDir $tmpDir -Context 'test' | Out-Null
         } 'cannot start with'
+        foreach ($badVaultUri in @(
+            'azkv://vault/sec&calc',
+            'gcpsm://proj/sec%PATH%',
+            'awssm://id|whoami',
+            'op://vault/item/sec>out',
+            'bw://item/sec;id',
+            'azkv://vault/sec^calc',
+            'azkv://vault/sec!VAR!',
+            'op://vault/item/sec<in'
+        )) {
+            Assert-Throws "Rejects cmd.exe metacharacters in '$badVaultUri'" {
+                Resolve-VaultSecretUri -Uri $badVaultUri -BaseDir $tmpDir -Context 'test' | Out-Null
+            } 'disallowed shell metacharacter'
+        }
+        foreach ($validUri in @(
+            'op://Dev/GitHub/token',
+            'azkv://my-vault/my-secret',
+            'gcpsm://my-proj/my-secret',
+            'awssm://prod/api/key',
+            'bw://notes/my-item'
+        )) {
+            $script:VaultResolverHook = { param($u) "resolved:$u" }
+            $resolvedValid = Resolve-VaultSecretUri -Uri $validUri -BaseDir $tmpDir -Context 'test'
+            Assert-True "Valid vault URI '$validUri' still resolves cleanly" ($resolvedValid -eq "resolved:$validUri")
+        }
     } finally {
         $script:VaultResolverHook = $null
     }
+    Assert-Throws "Rejects cmd.exe metacharacters without hook: azkv://vault/sec&calc" {
+        Resolve-VaultSecretUri -Uri 'azkv://vault/sec&calc' -BaseDir $tmpDir -Context 'test' | Out-Null
+    } 'disallowed shell metacharacter'
+    Assert-Throws "Rejects cmd.exe metacharacters without hook: gcpsm://proj/sec%PATH%" {
+        Resolve-VaultSecretUri -Uri 'gcpsm://proj/sec%PATH%' -BaseDir $tmpDir -Context 'test' | Out-Null
+    } 'disallowed shell metacharacter'
+    Assert-Throws "Rejects cmd.exe metacharacters without hook: awssm://id|whoami" {
+        Resolve-VaultSecretUri -Uri 'awssm://id|whoami' -BaseDir $tmpDir -Context 'test' | Out-Null
+    } 'disallowed shell metacharacter'
     Assert-Throws "Rejects unsupported vault URI scheme" {
         Resolve-VaultSecretUri -Uri 'unknown://vault/item' -BaseDir $tmpDir -Context 'test' | Out-Null
     } 'unsupported vault URI scheme'
@@ -919,6 +953,13 @@ try {
     # Invoke-VaultCliProcess separates stdout from stderr warnings without NativeCommandError
     $cliStdout = Invoke-VaultCliProcess -FileName 'powershell.exe' -Arguments @('-NoProfile', '-Command', '[Console]::Error.WriteLine("WARNING: CLI update available"); [Console]::Out.WriteLine("clean-secret-from-stdout")') -Context 'test.cli' -Uri 'op://v/i/f'
     Assert-True "Invoke-VaultCliProcess ignores stderr warnings and returns clean stdout" ($cliStdout -eq 'clean-secret-from-stdout')
+
+    # Invoke-VaultCliProcess rejects cmd.exe metacharacters on .cmd/.bat wrappers
+    $batchWrapper = Join-Path $tmpDir 'vault-stub.cmd'
+    [System.IO.File]::WriteAllText($batchWrapper, "@echo should-not-run`r`n")
+    Assert-Throws "Invoke-VaultCliProcess rejects cmd.exe metacharacter for .cmd wrapper" {
+        Invoke-VaultCliProcess -FileName $batchWrapper -Arguments @('secret&whoami') -Context 'test.cmd' -Uri 'azkv://v/s' | Out-Null
+    } 'disallowed cmd\.exe metacharacter'
 
     $agentProxyManifest = Join-Path $tmpDir 'ssh-agent-proxy.json'
     [System.IO.File]::WriteAllText($agentProxyManifest, (@{
