@@ -291,13 +291,14 @@ def find_listening_sockets(target_port):
 
 
 def kill_socket_inodes(inodes):
+    matched = set()
     if not inodes:
-        return
-    targets = {f"socket:[{ino}]" for ino in inodes}
+        return matched
+    target_map = {f"socket:[{ino}]": str(ino) for ino in inodes}
     try:
         entries = os.listdir(proc_root)
     except OSError:
-        return
+        return matched
     for entry in entries:
         if not entry.isdigit():
             continue
@@ -308,24 +309,36 @@ def kill_socket_inodes(inodes):
             continue
         for fd in fds:
             try:
-                if os.readlink(os.path.join(fd_dir, fd)) in targets:
+                link_target = os.readlink(os.path.join(fd_dir, fd))
+                if link_target in target_map:
+                    matched.add(target_map[link_target])
                     os.kill(int(entry), signal.SIGKILL)
                     break
             except OSError:
                 pass
+    return matched
 
 
 if action == "clear-squatters":
     squatters = [x for x in find_listening_sockets(port) if x[1] != 0]
     if squatters:
-        kill_socket_inodes([x[2] for x in squatters])
+        matched_inodes = kill_socket_inodes([x[2] for x in squatters])
         time.sleep(0.3)
         remaining = [x for x in find_listening_sockets(port) if x[1] != 0]
         if remaining:
+            rem_uid = remaining[0][1]
+            rem_ino = str(remaining[0][2])
             print(
-                f"[apply-policy] SECURITY ERROR: non-root process (uid={remaining[0][1]}) is squatting on 127.0.0.1:{port}",
+                f"[apply-policy] SECURITY ERROR: non-root process (uid={rem_uid}) is squatting on 127.0.0.1:{port}",
                 file=sys.stderr,
             )
+            if rem_ino not in matched_inodes:
+                print(
+                    f"[apply-policy] HINT: socket inode {rem_ino} (uid={rem_uid}) was not found in this distro's /proc — "
+                    f"it is likely owned by another WSL2 distro or local proxy sharing port {port}. "
+                    "Stop that listener or assign a different agentUser.uid (23000..27948) / '-Profile <name>' in box.local.json to use non-colliding proxy ports.",
+                    file=sys.stderr,
+                )
             sys.exit(1)
 elif action == "verify-root-bind":
     hex_port = f"{port:04X}"

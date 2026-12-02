@@ -803,10 +803,25 @@ class TestEgressProxyPortSecurity(unittest.TestCase):
                 rc = child.wait(timeout=2)
                 self.assertEqual(rc, -signal.SIGKILL, f"Expected SIGKILL on squatter PID {child.pid}, got {rc}")
                 self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn("another WSL2 distro", res.stderr)
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+
+    def test_clear_squatters_prints_cross_distro_hint_when_inode_absent_from_proc(self):
+        lo_hex = self._loopback_v4_hex()
+        with tempfile.TemporaryDirectory() as empty_proc:
+            res = self._run_port_helper(
+                "clear-squatters",
+                3128,
+                [self._proc_row(lo_hex, 3128, "0A", 1000, 777001)],
+                proc_root=empty_proc,
+            )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("SECURITY ERROR: non-root process (uid=1000) is squatting on 127.0.0.1:3128", res.stderr)
+        self.assertIn("another WSL2 distro", res.stderr)
+        self.assertIn("agentUser.uid", res.stderr)
 
     def test_verify_root_bind_checks_loopback_uid_zero_and_active_service(self):
         lo_hex = self._loopback_v4_hex()
