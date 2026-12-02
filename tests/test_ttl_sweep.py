@@ -256,5 +256,99 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
         self.assertIn("/usr/local/sbin/box-seed-secrets.sh --sweep-expired", hardening)
 
 
+@unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/dirfd semantics required")
+class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = self.tmp_dir.name
+        self.agent_home = os.path.join(self.root, "home", "agent")
+        self.state_dir = os.path.join(self.agent_home, ".config", "wsl-agent-sandbox")
+        self.keys_dir = os.path.join(self.state_dir, "keys")
+        self.env_d_dir = os.path.join(self.state_dir, "env.d")
+        self.etc_dir = os.path.join(self.root, "etc", "wsl-agent-sandbox")
+        for d in (self.agent_home, self.state_dir, self.keys_dir, self.env_d_dir, self.etc_dir):
+            os.makedirs(d, exist_ok=True)
+        self.policy_path = os.path.join(self.etc_dir, "policy.json")
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump({"agentUser": {"name": "agent", "uid": 26040, "gid": 26040}}, f)
+        self.cred_proxy_path = os.path.join(self.etc_dir, "credential-proxy.json")
+        self.secret_payload = '{"routes":{"claude":{"token":"SUPER_SECRET_TOKEN"}}}'
+        with open(self.cred_proxy_path, "w", encoding="utf-8") as f:
+            f.write(self.secret_payload)
+        os.chmod(self.cred_proxy_path, 0o600)
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def _load_ns(self):
+        ns, _ = load_seed_secrets_namespace(self.policy_path, ["--status"])
+        ns["AGENT_HOME"] = self.agent_home
+        ns["STATE_DIR"] = self.state_dir
+        ns["KEYS_DIR"] = self.keys_dir
+        ns["ENV_D_DIR"] = self.env_d_dir
+        ns["SECRETS_ENV_FILE"] = os.path.join(self.state_dir, "secrets.env")
+        ns["STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
+        ns["SSH_DIR"] = os.path.join(self.agent_home, ".ssh")
+        ns["SSH_CONFIG_FILE"] = os.path.join(self.agent_home, ".ssh", "config")
+        ns["GIT_USER_CONFIG_FILE"] = os.path.join(self.agent_home, ".gitconfig")
+        return ns
+
+    def test_symlinked_dir_and_file_to_root_secret_rejected_across_helpers(self):
+        ns = self._load_ns()
+
+        # 1. Symlinked directory inside AGENT_HOME -> root /etc/wsl-agent-sandbox
+        sym_dir = os.path.join(self.agent_home, ".aws")
+        os.symlink(self.etc_dir, sym_dir)
+        with mock.patch("os.chown", create=True) as m_chown, mock.patch("os.fchown", create=True) as m_fchown:
+            with self.assertRaises(ValueError):
+                ns["ensure_agent_dir"](os.path.join(sym_dir, "nested"), mode=0o700)
+            with self.assertRaises(ValueError):
+                ns["write_agent_file"](os.path.join(sym_dir, "credential-proxy.json"), "PWNED", mode=0o600)
+            with self.assertRaises(ValueError):
+                ns["read_agent_file_nofollow"](os.path.join(sym_dir, "credential-proxy.json"))
+            m_chown.assert_not_called()
+            m_fchown.assert_not_called()
+
+        with open(self.cred_proxy_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.secret_payload)
+
+        # 2. Symlinked files inside real AGENT_HOME directories -> /etc/wsl-agent-sandbox/credential-proxy.json
+        os.makedirs(ns["SSH_DIR"], exist_ok=True)
+        os.symlink(self.cred_proxy_path, ns["SSH_CONFIG_FILE"])
+        os.symlink(self.cred_proxy_path, ns["GIT_USER_CONFIG_FILE"])
+        os.symlink(self.cred_proxy_path, os.path.join(self.env_d_dir, "evil.env"))
+
+        secret_ino = os.stat(self.cred_proxy_path).st_ino
+        etc_ino = os.stat(self.etc_dir).st_ino
+        fchown_inos = []
+
+        def track_fchown(fd, uid, gid):
+            fchown_inos.append(os.fstat(fd).st_ino)
+
+        with mock.patch("os.chown", create=True) as m_chown, mock.patch("os.fchown", side_effect=track_fchown, create=True):
+            with self.assertRaises(ValueError):
+                ns["read_agent_file_nofollow"](ns["SSH_CONFIG_FILE"])
+            with self.assertRaises(ValueError):
+                ns["write_agent_file"](ns["SSH_CONFIG_FILE"], "OVERWRITTEN")
+            with self.assertRaises(ValueError):
+                ns["update_ssh_config"](ssh_hosts_block="Host foo")
+            with self.assertRaises(ValueError):
+                ns["update_gitconfig_include"](True)
+            with self.assertRaises(ValueError):
+                ns["rebuild_secrets_env"]()
+            m_chown.assert_not_called()
+            self.assertNotIn(secret_ino, fchown_inos)
+            self.assertNotIn(etc_ino, fchown_inos)
+
+        # Verify target secret file remained untouched and never leaked into secrets.env
+        with open(self.cred_proxy_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.secret_payload)
+        self.assertFalse(os.path.exists(ns["SECRETS_ENV_FILE"]))
+
+        # 3. Path traversal outside AGENT_HOME rejected
+        with self.assertRaises(ValueError):
+            ns["read_agent_file_nofollow"](os.path.join(self.agent_home, "..", "..", "etc", "wsl-agent-sandbox", "credential-proxy.json"))
+
+
 if __name__ == "__main__":
     unittest.main()
