@@ -31,7 +31,7 @@ AGENT_NAME="$(python3 -c 'import json; d=json.load(open("/etc/wsl-agent-sandbox/
 AGENT_UID="$(python3 -c 'import json; d=json.load(open("/etc/wsl-agent-sandbox/policy.json")); print(d["agentUser"]["uid"])')"
 AGENT_GID="$(python3 -c 'import json; d=json.load(open("/etc/wsl-agent-sandbox/policy.json")); print(d["agentUser"]["gid"])')"
 
-log "Configuring /etc/wsl.conf (automount=false, interop=false, systemd=true, default=${AGENT_NAME})..."
+log "Configuring /etc/wsl.conf (automount=false, interop=false, systemd=true, generateResolvConf=false, default=${AGENT_NAME})..."
 cat >/etc/wsl.conf <<EOF
 [automount]
 enabled = false
@@ -44,10 +44,57 @@ appendWindowsPath = false
 [boot]
 systemd = true
 
+[network]
+generateResolvConf = false
+
 [user]
 default = ${AGENT_NAME}
 EOF
 chmod 0644 /etc/wsl.conf
+
+# Snapshot WSL's resolver into a static regular file before restarting with generateResolvConf=false.
+python3 - <<'PYEOF'
+import ipaddress
+import os
+import tempfile
+
+target = "/etc/resolv.conf"
+chosen = []
+try:
+    with open(target, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                addr = parts[1].split("%")[0]
+                try:
+                    ip = str(ipaddress.ip_address(addr))
+                    if ip not in chosen:
+                        chosen.append(ip)
+                except ValueError:
+                    pass
+except OSError:
+    pass
+
+if "10.255.255.254" in chosen or not chosen:
+    chosen = ["10.255.255.254"]
+
+content = "# Managed by wsl-agent-sandbox (provision.sh)\n" + "".join(f"nameserver {ip}\n" for ip in chosen)
+if os.path.islink(target):
+    os.unlink(target)
+fd, tmp = tempfile.mkstemp(prefix=".resolv-", dir="/etc")
+try:
+    os.fchmod(fd, 0o644)
+    os.fchown(fd, 0, 0)
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        wf.write(content)
+    os.replace(tmp, target)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYEOF
 
 log "Creating dedicated non-root user ${AGENT_NAME} (UID=${AGENT_UID}, GID=${AGENT_GID}) with NO sudo..."
 if ! getent group agent-docker >/dev/null; then

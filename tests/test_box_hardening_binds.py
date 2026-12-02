@@ -199,6 +199,71 @@ class TestBoxHardeningBinds(unittest.TestCase):
             sync_errors([], path=err_file)
             self.assertFalse(os.path.exists(err_file))
 
+    def test_build_resolv_conf_content_tunneling_and_fallback(self):
+        build_fn = self.helpers["build_resolv_conf_content"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            priv = os.path.join(tmpdir, "priv-resolv.conf")
+            tgt = os.path.join(tmpdir, "etc-resolv.conf")
+
+            # 1. DNS tunneling present in private /mnt/wsl/resolv.conf -> writes fixed 10.255.255.254
+            with open(priv, "w", encoding="utf-8") as f:
+                f.write("nameserver 10.255.255.254\nsearch corp.example\n")
+            out = build_fn(priv, tgt, has_loopback0=False)
+            self.assertEqual(out, "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n")
+
+            # 2. Non-tunneling NAT mode -> copies nameservers from private resolv.conf
+            with open(priv, "w", encoding="utf-8") as f:
+                f.write("nameserver 172.24.160.1\nnameserver 172.24.160.2\n")
+            out_nat = build_fn(priv, tgt, has_loopback0=False)
+            self.assertEqual(
+                out_nat,
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 172.24.160.1\nnameserver 172.24.160.2\n",
+            )
+
+            # 3. Mirrored mode (loopback0) always uses 10.255.255.254
+            self.assertEqual(
+                build_fn(priv, tgt, has_loopback0=True),
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n",
+            )
+
+            # 4. After reboot with generateResolvConf=false (private file absent): preserves valid regular target or defaults to 10.255.255.254
+            os.unlink(priv)
+            with open(tgt, "w", encoding="utf-8") as f:
+                f.write("nameserver 172.24.160.1\n")
+            self.assertIn("nameserver 172.24.160.1\n", build_fn(priv, tgt, has_loopback0=False))
+
+            os.unlink(tgt)
+            secret_target = os.path.join(tmpdir, "secret.txt")
+            with open(secret_target, "w", encoding="utf-8") as f:
+                f.write("nameserver 192.0.2.99\n")
+            os.symlink(secret_target, tgt)
+            self.assertEqual(
+                build_fn(priv, tgt, has_loopback0=False),
+                "# Managed by wsl-agent-sandbox (box-hardening.sh)\nnameserver 10.255.255.254\n",
+            )
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink/mode semantics required")
+    def test_sync_resolv_conf_replaces_symlinks_without_following(self):
+        sync_fn = self.helpers["sync_resolv_conf"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tgt = os.path.join(tmpdir, "resolv.conf")
+            priv = os.path.join(tmpdir, "priv-resolv.conf")
+            outside = os.path.join(tmpdir, "outside-secret.txt")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("DO_NOT_OVERWRITE")
+            os.symlink(outside, tgt)
+            with open(priv, "w", encoding="utf-8") as f:
+                f.write("nameserver 10.255.255.254\n")
+
+            sync_fn(tgt, priv, has_loopback0=True, chattr_bin=None)
+            self.assertFalse(os.path.islink(tgt))
+            self.assertTrue(os.path.isfile(tgt))
+            self.assertEqual(os.stat(tgt).st_mode & 0o777, 0o644)
+            with open(tgt, encoding="utf-8") as f:
+                self.assertIn("nameserver 10.255.255.254\n", f.read())
+            with open(outside, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "DO_NOT_OVERWRITE")
+
 
 if __name__ == "__main__":
     unittest.main()

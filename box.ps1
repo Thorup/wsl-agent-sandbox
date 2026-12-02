@@ -364,7 +364,7 @@ function Invoke-Init {
         throw "Provisioning failed with exit code $LASTEXITCODE."
     }
 
-    Write-Host "[init] Restarting '$distro' so /etc/wsl.conf (automount=false, interop=false, systemd=true) takes effect..."
+    Write-Host "[init] Restarting '$distro' so /etc/wsl.conf (automount=false, interop=false, systemd=true, generateResolvConf=false) takes effect..."
     & wsl.exe --terminate $distro | Out-Null
     Start-Sleep -Seconds 2
 
@@ -469,9 +469,22 @@ function Invoke-Apply {
     if ($needsProxyRebuild) {
         Build-WslDockerPolicyProxy -DistroName $distro -ExpectedHash $expectedProxyHash
     }
+    $wslConfBefore = (& wsl.exe -d $distro -u root -- sh -c 'if [ -f /etc/wsl.conf ]; then cat /etc/wsl.conf; fi' 2>$null | Out-String)
     & wsl.exe -d $distro -u root -- /usr/local/sbin/box-apply-policy.sh
     if ($LASTEXITCODE -ne 0) {
         throw "apply-policy.sh failed with exit code $LASTEXITCODE."
+    }
+    $wslConfAfter = (& wsl.exe -d $distro -u root -- sh -c 'if [ -f /etc/wsl.conf ]; then cat /etc/wsl.conf; fi' 2>$null | Out-String)
+    if ($wslConfBefore -ne $wslConfAfter) {
+        Write-Host "[apply] /etc/wsl.conf updated (generateResolvConf=false); restarting '$distro' so WSL applies it..."
+        & wsl.exe --terminate $distro | Out-Null
+        Start-Sleep -Seconds 2
+        if (-not (Wait-WslSystemdReady -DistroName $distro -TimeoutSeconds 60)) {
+            throw "Distro '$distro' failed to restart cleanly after /etc/wsl.conf update."
+        }
+        if ($Config.docker.enabled) {
+            [void](Sync-DockerDesktopSocketBridge)
+        }
     }
 }
 
@@ -940,6 +953,13 @@ function Invoke-Doctor {
                     Write-Host "         $line"
                 }
             }
+            $hasFail = $true
+        }
+        $resolvCheck = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -L /etc/resolv.conf ]; then echo SYMLINK; elif [ ! -f /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ]; then echo EMPTY; elif ! grep -qE "^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+" /etc/resolv.conf; then echo NO_NS; else echo OK; fi' 2>$null | Out-String).Trim()
+        if ($resolvCheck -eq 'OK') {
+            Write-Host "  [PASS] /etc/resolv.conf is a static regular file with nameserver(s)"
+        } else {
+            Write-Host "  [FAIL] /etc/resolv.conf check failed ($resolvCheck; run '.\box.ps1 apply' to fix)"
             $hasFail = $true
         }
     } else {

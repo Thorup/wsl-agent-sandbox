@@ -532,6 +532,7 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
 
             env = os.environ.copy()
             env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["BOX_WSL_CONF"] = os.path.join(tmpdir, "wsl.conf")
             res = subprocess.run(["bash", script_copy], env=env, text=True, capture_output=True)
             with open(hardening_log, encoding="utf-8") as f:
                 calls = f.read().splitlines()
@@ -584,6 +585,40 @@ class TestApplyPolicyExitTrap(unittest.TestCase):
         self.assertEqual(calls, ["open=1", "open=0"])
         self.assertIn("192.0.2.55", self._last_profile_text)
         self.assertIn("192.0.2.55", self._last_env_text)
+
+    def test_sync_wsl_conf_enables_generate_resolv_conf_false_idempotently(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wsl_conf = os.path.join(tmpdir, "wsl.conf")
+            # 1. Existing box wsl.conf lacking [network] inserts generateResolvConf = false before [user]
+            with open(wsl_conf, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "[automount]\nenabled = false\n\n"
+                    "[interop]\nenabled = false\n\n"
+                    "[boot]\nsystemd = true\n\n"
+                    "[user]\ndefault = agent\n"
+                )
+            cmd = f'source "{APPLY_POLICY_SH}" && sync_wsl_conf "{wsl_conf}"'
+            r1 = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn("generateResolvConf = false", r1.stdout)
+            with open(wsl_conf, encoding="utf-8") as f:
+                txt1 = f.read()
+            self.assertIn("[network]\ngenerateResolvConf = false\n", txt1)
+            self.assertLess(txt1.index("[network]"), txt1.index("[user]"))
+
+            # 2. Second run is a no-op (does not rewrite / print update)
+            r2 = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout.strip(), "")
+
+            # 3. Existing [network] with generateResolvConf = true is corrected to false
+            with open(wsl_conf, "w", encoding="utf-8", newline="\n") as f:
+                f.write("[network]\ngenerateResolvConf = true\nhostname = mybox\n")
+            r3 = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            with open(wsl_conf, encoding="utf-8") as f:
+                txt3 = f.read()
+            self.assertIn("[network]\ngenerateResolvConf = false\nhostname = mybox\n", txt3)
 
     def test_main_aborts_before_install_tools_when_hardening_fails(self):
         res, calls = self._run_main_with_stubs(fail_initial_hardening=True)

@@ -257,6 +257,8 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         dig_script: str | None,
         curl_script: str,
         os_release_text: str = 'ID=ubuntu\nVERSION_CODENAME=noble\n',
+        getent_script: str | None = 'echo "93.184.216.34 example.com"\nexit 0\n',
+        resolv_setup=None,
     ):
         with tempfile.TemporaryDirectory() as tmpdir:
             posix_tmp = self._posix_expr(tmpdir)
@@ -268,12 +270,19 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             binfmt_dir = os.path.join(tmpdir, "binfmt")
             missing_dir = os.path.join(tmpdir, "missing")
             script_copy = os.path.join(tmpdir, "verify-isolation.sh")
+            resolv_conf_path = os.path.join(tmpdir, "resolv.conf")
             nc_log = os.path.join(tmpdir, "nc.log")
             dig_log = os.path.join(tmpdir, "dig.log")
             curl_log = os.path.join(tmpdir, "curl.log")
 
             for d in (mock_bin, sys_bin, etc_sandbox, binfmt_dir, missing_dir):
                 os.makedirs(d, exist_ok=True)
+
+            if resolv_setup is None:
+                with open(resolv_conf_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("nameserver 10.255.255.254\n")
+            else:
+                resolv_setup(resolv_conf_path, tmpdir)
 
             with open(verify_policy_path, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(verify_policy, f)
@@ -321,6 +330,12 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
                 f'echo "$*" >> "{self._posix_expr(curl_log)}"\n'
                 f"{curl_script}",
             )
+            if getent_script is not None:
+                self._write_exec(
+                    os.path.join(mock_bin, "getent"),
+                    "#!/usr/bin/env bash\n"
+                    f"{getent_script}",
+                )
 
             with open(VERIFY_SCRIPT, encoding="utf-8") as f:
                 content = f.read()
@@ -347,6 +362,7 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{self._posix_expr(mock_bin)}:{self._posix_expr(sys_bin)}"
             env["HOME"] = posix_tmp
+            env["BOX_RESOLV_CONF"] = self._posix_expr(resolv_conf_path)
             for var in ("WSL_INTEROP", "DISPLAY", "WAYLAND_DISPLAY"):
                 env.pop(var, None)
 
@@ -604,6 +620,71 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
         self.assertEqual(proc_no_dig.returncode, 1, proc_no_dig.stdout)
         self.assertIn("[FAIL] Required DNS probe binary 'dig' not found in PATH", proc_no_dig.stdout)
         self.assertNotIn("[PASS] Direct external DNS blocked in allowlist mode", proc_no_dig.stdout)
+
+    def test_resolv_conf_and_open_mode_dns_lookup_failures(self):
+        policy = {
+            "egressMode": "open",
+            "blockHostAndLan": True,
+            "dockerEnabled": False,
+            "allowedDomains": [],
+            "egressProxyPort": 3128,
+            "credentialProxyPort": 3129,
+            "expectedTools": ["python3"],
+        }
+        curl_ok = "exit 0\n"
+
+        # Healthy regular resolv.conf + working DNS lookup passes in open mode
+        proc_ok, _, _, _ = self._run_verify_script(policy, nc_script="exit 1\n", dig_script="exit 1\n", curl_script=curl_ok)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout)
+        self.assertIn("[PASS] /etc/resolv.conf is a regular file with valid nameserver configuration", proc_ok.stdout)
+        self.assertIn("[PASS] DNS lookup (getent hosts example.com) succeeded", proc_ok.stdout)
+
+        # Open-mode DNS failure (EAI_AGAIN scenario) fails cleanly
+        proc_dns_fail, _, _, _ = self._run_verify_script(
+            policy,
+            nc_script="exit 1\n",
+            dig_script="exit 1\n",
+            curl_script=curl_ok,
+            getent_script="exit 2\n",
+        )
+        self.assertEqual(proc_dns_fail.returncode, 1, proc_dns_fail.stdout)
+        self.assertIn("[FAIL] DNS lookup (getent hosts example.com) failed", proc_dns_fail.stdout)
+
+        def make_dangling(p, tmp):
+            os.symlink(os.path.join(tmp, "nonexistent-mnt-wsl-resolv"), p)
+
+        def make_live_symlink(p, tmp):
+            real = os.path.join(tmp, "real-resolv")
+            with open(real, "w", encoding="utf-8") as f:
+                f.write("nameserver 10.255.255.254\n")
+            os.symlink(real, p)
+
+        def make_empty(p, _tmp):
+            with open(p, "w", encoding="utf-8"):
+                pass
+
+        def make_no_ns(p, _tmp):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("# comment only\nsearch example.com\n")
+
+        for label, setup_fn, expected_msg in (
+            ("missing", lambda _p, _t: None, "is missing"),
+            ("dangling-symlink", make_dangling, "dangling symlink"),
+            ("live-symlink", make_live_symlink, "is a symlink"),
+            ("empty", make_empty, "is empty or not a regular file"),
+            ("no-nameserver", make_no_ns, "has no nameserver entries"),
+        ):
+            with self.subTest(case=label):
+                proc_bad, _, _, _ = self._run_verify_script(
+                    policy,
+                    nc_script="exit 1\n",
+                    dig_script="exit 1\n",
+                    curl_script=curl_ok,
+                    resolv_setup=setup_fn,
+                )
+                self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout)
+                self.assertIn("[FAIL]", proc_bad.stdout)
+                self.assertIn(expected_msg, proc_bad.stdout)
 
 
 if __name__ == "__main__":
