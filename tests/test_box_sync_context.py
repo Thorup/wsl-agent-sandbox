@@ -567,6 +567,89 @@ class TestBoxSyncContext(unittest.TestCase):
         )
         self.assertIn("Activated AWS profile 'staging'", res_aws.stdout)
 
+    def test_expanded_telemetry_surfaces_limits_tools_and_secret_lifecycle_without_secrets(self):
+        rich_policy = {
+            "distroName": "wsl-agent-sandbox",
+            "agentUser": self.policy["agentUser"],
+            "sharedFolders": [],
+            "network": {
+                "blockHostAndLan": True,
+                "egressMode": "allowlist",
+                "allowedDomains": ["api.github.com"],
+                "blockedCidrs": ["10.0.0.0/8"],
+                "logDrops": True,
+            },
+            "docker": {
+                "enabled": True,
+                "allowBindPrefixes": ["/home/agent"],
+                "allowBuildKit": False,
+                "allowedRegistries": ["docker.io", "ghcr.io"],
+                "allowCapAdd": ["NET_BIND_SERVICE"],
+                "denyEndpoints": ["/plugins", "/swarm"],
+                "defaultLimits": {"memoryBytes": 536870912, "pidsLimit": 128},
+                "maxLimits": {"memoryBytes": 1073741824, "nanoCpus": 2000000000},
+            },
+            "resources": {"memoryMax": "8G", "cpuQuota": "200%", "tasksMax": 512},
+            "packages": {
+                "apt": ["git", "jq"],
+                "installDockerCli": True,
+                "installRust": False,
+                "installUv": True,
+            },
+        }
+        rich_state = {
+            "services": {
+                "claude": {
+                    "updatedAt": "2026-12-02T20:00:00Z",
+                    "expiresAt": "2026-12-03T00:00:00Z",
+                    "envVars": ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"],
+                },
+                "jira": {
+                    "updatedAt": "2026-12-02T20:00:00Z",
+                    "server": "http://127.0.0.1:3129/jira",
+                    "projectKey": "SAN",
+                },
+                "env": {
+                    "updatedAt": "2026-12-02T20:00:00Z",
+                    "envVars": ["MY_SECRET"],
+                },
+            }
+        }
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(rich_policy, f)
+        with open(self.root_state_file, "w", encoding="utf-8") as f:
+            json.dump(rich_state, f)
+
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        env = dict(os.environ, HOME=self.agent_home)
+        box_ctx_bin = os.path.join(self.bin_dir, "box-context")
+        json_out = subprocess.run([sys.executable, box_ctx_bin, "--json"], env=env, capture_output=True, text=True, check=True).stdout
+        summary = json.loads(json_out)
+
+        self.assertEqual(summary["network"]["blockedCidrs"], ["10.0.0.0/8"])
+        self.assertTrue(summary["network"]["logDrops"])
+        self.assertFalse(summary["docker"]["allowBuildKit"])
+        self.assertEqual(summary["docker"]["allowedRegistries"], ["docker.io", "ghcr.io"])
+        self.assertEqual(summary["docker"]["allowCapAdd"], ["NET_BIND_SERVICE"])
+        self.assertEqual(summary["docker"]["denyEndpoints"], ["/plugins", "/swarm"])
+        self.assertEqual(summary["docker"]["maxLimits"], {"memoryBytes": 1073741824, "nanoCpus": 2000000000})
+        self.assertTrue(summary["docker"]["tenantIsolation"])
+        self.assertEqual(summary["resources"], {"memoryMax": "8G", "cpuQuota": "200%", "tasksMax": 512})
+        self.assertEqual(summary["packages"]["enabledTools"], ["installDockerCli", "installUv"])
+        self.assertEqual(summary["packages"]["disabledTools"], ["installRust"])
+        self.assertEqual(summary["packages"]["apt"], ["git", "jq"])
+        self.assertTrue(summary["seededServices"]["claude"]["hasTtl"])
+        self.assertTrue(summary["seededServices"]["claude"]["proxyInject"])
+        self.assertTrue(summary["seededServices"]["jira"]["proxyInject"])
+        self.assertFalse(summary["seededServices"]["env"]["hasTtl"])
+
+        md_out = subprocess.run([sys.executable, box_ctx_bin], env=env, capture_output=True, text=True, check=True).stdout
+        self.assertIn("memoryMax=`8G`", md_out)
+        self.assertIn("`installDockerCli`", md_out)
+        self.assertIn("`proxyInject`, TTL until `2026-12-03T00:00:00Z`", md_out)
+        self.assertIn("`env`**: Seeded and active (no TTL)", md_out)
+
 
 if __name__ == "__main__":
     unittest.main()
