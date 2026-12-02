@@ -161,6 +161,16 @@ func NormalizeAPIPath(rawPath string) string {
 	return cleaned
 }
 
+func (p *Policy) checkBuildKitAllowed(target string) error {
+	if !p.AllowBuildKit {
+		return deny("BuildKit (%s) is disabled by policy", target)
+	}
+	if p.ForceInternalNetwork || len(p.AllowedRegistries) > 0 {
+		return deny("BuildKit (%s) is disabled when docker.forceInternalNetwork or docker.allowedRegistries is active", target)
+	}
+	return nil
+}
+
 // CheckEndpoint verifies that the request path and method are allowed by policy.
 func (p *Policy) CheckEndpoint(method, rawPath string, query map[string][]string) error {
 	if !p.Enabled {
@@ -182,13 +192,7 @@ func (p *Policy) CheckEndpoint(method, rawPath string, query map[string][]string
 	// BuildKit endpoints require allowBuildKit and must not bypass network/registry restrictions.
 	for _, bk := range buildKitEndpointPrefixes {
 		if norm == bk || strings.HasPrefix(norm, bk+"/") {
-			if !p.AllowBuildKit {
-				return deny("BuildKit endpoint %q is disabled by policy", norm)
-			}
-			if p.ForceInternalNetwork || len(p.AllowedRegistries) > 0 {
-				return deny("BuildKit endpoint %q is disabled when docker.forceInternalNetwork or docker.allowedRegistries is active", norm)
-			}
-			return nil
+			return p.checkBuildKitAllowed(norm)
 		}
 	}
 
@@ -215,6 +219,11 @@ func (p *Policy) CheckEndpoint(method, rawPath string, query map[string][]string
 			lk := strings.ToLower(k)
 			for _, v := range vals {
 				lv := strings.ToLower(strings.TrimSpace(v))
+				if lk == "version" && lv == "2" {
+					if err := p.checkBuildKitAllowed("/build?version=2"); err != nil {
+						return err
+					}
+				}
 				if lk == "networkmode" {
 					if lv == "host" || strings.HasPrefix(lv, "host:") || strings.HasPrefix(lv, "ns:") {
 						return deny("build networkmode %q is forbidden", v)
