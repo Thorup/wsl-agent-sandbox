@@ -2627,16 +2627,19 @@ function Invoke-WslRootStdinCommand {
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     try {
-        if ($StdinText.Length -gt 0) {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            $bytes = $utf8NoBom.GetBytes($StdinText)
-            $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-            $proc.StandardInput.BaseStream.Flush()
-        }
-        $proc.StandardInput.Close()
-
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
+        try {
+            if ($StdinText.Length -gt 0) {
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                $bytes = $utf8NoBom.GetBytes($StdinText)
+                $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+                $proc.StandardInput.BaseStream.Flush()
+            }
+        } finally {
+            $proc.StandardInput.Close()
+        }
+
         $proc.WaitForExit()
 
         $stdout = $stdoutTask.GetAwaiter().GetResult()

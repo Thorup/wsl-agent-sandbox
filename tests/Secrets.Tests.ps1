@@ -1216,6 +1216,20 @@ try {
     } finally {
         $script:VaultResolverHook = $null
     }
+
+    # Invoke-WslRootStdinCommand must begin async stdout/stderr reads before writing stdin
+    $stdinFnText = (Get-Item Function:\Invoke-WslRootStdinCommand).ScriptBlock.Ast.Extent.Text
+    $outReadIdx = $stdinFnText.IndexOf('StandardOutput.ReadToEndAsync()')
+    $errReadIdx = $stdinFnText.IndexOf('StandardError.ReadToEndAsync()')
+    $stdinWriteIdx = $stdinFnText.IndexOf('StandardInput.BaseStream.Write(')
+    $stdinCloseIdx = $stdinFnText.IndexOf('StandardInput.Close()')
+    Assert-True "Invoke-WslRootStdinCommand starts async stdout/stderr reads before stdin write/close" (
+        $outReadIdx -ge 0 -and
+        $errReadIdx -ge 0 -and
+        $stdinWriteIdx -gt $outReadIdx -and
+        $stdinWriteIdx -gt $errReadIdx -and
+        $stdinCloseIdx -gt $stdinWriteIdx
+    )
 } finally {
     [Environment]::SetEnvironmentVariable('WSL_AGENT_SANDBOX_SECRETS_PATH', $prevEnvManifest)
     [Environment]::SetEnvironmentVariable('TEST_SANDBOX_GH_TOKEN', $prevTestToken)
