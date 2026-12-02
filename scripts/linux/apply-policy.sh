@@ -434,6 +434,11 @@ else:
 ' "${POLICY_FILE}")"
 
   if pidof systemd >/dev/null 2>&1; then
+    for unit in systemd-resolved.service systemd-resolved-monitor.socket systemd-resolved-varlink.socket; do
+      systemctl stop "${unit}" >/dev/null 2>&1 || true
+      systemctl disable "${unit}" >/dev/null 2>&1 || true
+      systemctl mask "${unit}" >/dev/null 2>&1 || true
+    done
     systemctl daemon-reload
     if [[ -f /etc/systemd/system/box-ttl-sweep.service ]]; then
       systemctl enable box-ttl-sweep.service >/dev/null 2>&1 || true

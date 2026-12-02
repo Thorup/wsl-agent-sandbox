@@ -500,6 +500,13 @@ class TestRepoContracts(unittest.TestCase):
             "Sync-HostIpsIfChanged must invoke box-hardening.sh --firewall-only",
         )
 
+        # Redundant systemd-resolved must be masked in provision.sh and apply-policy.sh (#274)
+        with open(os.path.join(REPO_ROOT, "scripts", "linux", "apply-policy.sh"), encoding="utf-8") as f:
+            apply_sh = f.read()
+        for name, content in (("provision.sh", provision_sh), ("apply-policy.sh", apply_sh)):
+            self.assertIn("systemd-resolved.service", content, f"{name} must mask systemd-resolved.service")
+            self.assertIn("systemctl mask", content, f"{name} must call systemctl mask on systemd-resolved units")
+
     def test_box_context_explain_catalog_matches_box_schema(self):
         import importlib.util
 
