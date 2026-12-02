@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,13 +92,53 @@ func (m *EphemeralMountManager) NextMountName() string {
 	return fmt.Sprintf("bind-%d", id)
 }
 
+func parseBindSeq(name string) (uint64, bool) {
+	if !strings.HasPrefix(name, "bind-") {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimPrefix(name, "bind-"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func (m *EphemeralMountManager) AdvanceSeqAtLeast(minVal uint64) {
+	for {
+		cur := m.seq.Load()
+		if cur >= minVal {
+			return
+		}
+		if m.seq.CompareAndSwap(cur, minVal) {
+			return
+		}
+	}
+}
+
 func (m *EphemeralMountManager) Track(containerID, containerName string, targets []string) {
 	if containerID == "" || len(targets) == 0 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.byID[containerID] = append(m.byID[containerID], targets...)
+	existing := m.byID[containerID]
+	for _, t := range targets {
+		cleanT := filepath.Clean(t)
+		if seqN, ok := parseBindSeq(filepath.Base(cleanT)); ok {
+			m.AdvanceSeqAtLeast(seqN)
+		}
+		seen := false
+		for _, prev := range existing {
+			if filepath.Clean(prev) == cleanT {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			existing = append(existing, cleanT)
+		}
+	}
+	m.byID[containerID] = existing
 	cleanName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
 	if cleanName != "" {
 		m.aliases[cleanName] = containerID
@@ -174,15 +215,25 @@ func (m *EphemeralMountManager) CleanupAbsent(activeIDs map[string]bool) {
 
 // CleanupStale removes any leftover ephemeral mounts from prior proxy runs.
 func (m *EphemeralMountManager) CleanupStale(root string) {
+	m.CleanupStaleExcept(root, nil)
+}
+
+// CleanupStaleExcept removes entries under root whose cleaned paths are not in activeTargets.
+func (m *EphemeralMountManager) CleanupStaleExcept(root string, activeTargets map[string]bool) {
 	if root == "" {
 		return
 	}
-	entries, err := os.ReadDir(root)
+	cleanRoot := filepath.Clean(root)
+	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		_ = m.mounter.UnmountAndRemove(filepath.Join(root, e.Name()))
+		full := filepath.Clean(filepath.Join(cleanRoot, e.Name()))
+		if activeTargets != nil && activeTargets[full] {
+			continue
+		}
+		_ = m.mounter.UnmountAndRemove(full)
 	}
 }
 
