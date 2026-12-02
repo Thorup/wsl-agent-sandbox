@@ -398,6 +398,21 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
             self.assertGreater(ct_pos, skuid_pos, mangle_body)
             self.assertIn("tcp dport { 8080 } meta mark set meta mark | 0x00002604 accept", mangle_body)
 
+    def test_box_hardening_firewall_only_rejects_extra_args_and_gates_mounts(self):
+        proc = subprocess.run(
+            ["bash", BOX_HARDENING_SH, "--firewall-only", "unexpected"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--firewall-only takes no additional arguments", proc.stderr)
+
+        with open(BOX_HARDENING_SH, encoding="utf-8") as f:
+            hardening_sh = f.read()
+        self.assertIn('if [[ "${DRY_RUN_NFT}" -eq 0 && "${FIREWALL_ONLY}" -eq 0 ]]; then', hardening_sh)
+        self.assertIn("if firewall_only:", hardening_sh)
+        self.assertIn("firewallOnly={firewall_only}", hardening_sh)
+
     def test_scripts_ordering_and_proxy_unset_contracts(self):
         with open(APPLY_POLICY_SH, encoding="utf-8") as f:
             apply_sh = f.read()
