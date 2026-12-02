@@ -47,10 +47,14 @@ type PolicyProxy struct {
 }
 
 func NewPolicyProxy(upstreamSocket string, initial *Policy, logger *log.Logger) *PolicyProxy {
+	return NewPolicyProxyWithMounter(upstreamSocket, initial, logger, nil)
+}
+
+func NewPolicyProxyWithMounter(upstreamSocket string, initial *Policy, logger *log.Logger, mounter BindMounter) *PolicyProxy {
 	if logger == nil {
 		logger = log.Default()
 	}
-	bm := NewEphemeralMountManager(nil)
+	bm := NewEphemeralMountManager(mounter)
 	if initial != nil {
 		initial.bindManager = bm
 	}

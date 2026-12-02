@@ -2229,19 +2229,20 @@ func TestStartupBindPreservationAndDistroScoping(t *testing.T) {
 	mu.Lock()
 	failList = true
 	mu.Unlock()
-	ppFail := NewPolicyProxy(upSock, &Policy{
+	mounterFail := &mockBindMounter{}
+	ppFail := NewPolicyProxyWithMounter(upSock, &Policy{
 		Enabled:             true,
 		DistroName:          distro,
 		EphemeralBindRoot:   ephRoot,
 		EphemeralDaemonRoot: daemonRoot,
-	}, log.New(io.Discard, "", 0))
+	}, log.New(io.Discard, "", 0), mounterFail)
 	if ppFail.startupReconciled.Load() {
 		ppFail.Close()
 		t.Fatalf("expected startupReconciled=false when /containers/json returns 500")
 	}
 	ppFail.Close()
-	if _, err := os.Stat(orphanBind); err != nil {
-		t.Fatalf("expected orphan bind not to be wiped when upstream failed, got %v", err)
+	if _, u := mounterFail.counts(); u != 0 {
+		t.Fatalf("expected no unmounts when /containers/json returns 500, got %d", u)
 	}
 
 	// 2. Normal restart with reachable Docker preserves active bind-2, removes orphan bind-5, and scopes by DistroName.
@@ -2249,12 +2250,13 @@ func TestStartupBindPreservationAndDistroScoping(t *testing.T) {
 	failList = false
 	seenFilter = ""
 	mu.Unlock()
-	pp := NewPolicyProxy(upSock, &Policy{
+	mounter := &mockBindMounter{}
+	pp := NewPolicyProxyWithMounter(upSock, &Policy{
 		Enabled:             true,
 		DistroName:          distro,
 		EphemeralBindRoot:   ephRoot,
 		EphemeralDaemonRoot: daemonRoot,
-	}, log.New(io.Discard, "", 0))
+	}, log.New(io.Discard, "", 0), mounter)
 	defer pp.Close()
 
 	mu.Lock()
@@ -2266,11 +2268,11 @@ func TestStartupBindPreservationAndDistroScoping(t *testing.T) {
 	if !pp.bindManager.HasTracked() {
 		t.Fatalf("expected active bind-2 container to be re-tracked on startup")
 	}
-	if _, err := os.Stat(activeBind); err != nil {
-		t.Fatalf("expected active bind-2 directory to be preserved on restart, got %v", err)
-	}
-	if _, err := os.Stat(orphanBind); !os.IsNotExist(err) {
-		t.Fatalf("expected orphaned bind-5 directory to be removed on restart, stat err=%v", err)
+	mounter.mu.Lock()
+	unmounted := append([]string(nil), mounter.unmounted...)
+	mounter.mu.Unlock()
+	if len(unmounted) != 1 || unmounted[0] != orphanBind {
+		t.Fatalf("expected only orphan %q to be unmounted on restart, got %v", orphanBind, unmounted)
 	}
 	if next := pp.bindManager.NextMountName(); next != "bind-3" {
 		t.Fatalf("expected NextMountName() after preserved bind-2 to advance to bind-3, got %q", next)
@@ -2341,12 +2343,13 @@ func TestEventsStreamDoesNotStarvePeriodicReconciliation(t *testing.T) {
 	go func() { _ = upSrv.Serve(upLn) }()
 	defer upSrv.Close()
 
-	pp := NewPolicyProxy(upSock, &Policy{
+	mounter := &mockBindMounter{}
+	pp := NewPolicyProxyWithMounter(upSock, &Policy{
 		Enabled:             true,
 		DistroName:          "test",
 		EphemeralBindRoot:   ephRoot,
 		EphemeralDaemonRoot: daemonRoot,
-	}, log.New(io.Discard, "", 0))
+	}, log.New(io.Discard, "", 0), mounter)
 	defer pp.Close()
 
 	if !pp.bindManager.HasTracked() {
@@ -2374,7 +2377,10 @@ func TestEventsStreamDoesNotStarvePeriodicReconciliation(t *testing.T) {
 	if pp.bindManager.HasTracked() {
 		t.Fatalf("expected periodic reconciliation to clean disappeared container even while /events stays open (calls=%d)", reconCalls.Load())
 	}
-	if _, err := os.Stat(activeBind); !os.IsNotExist(err) {
-		t.Fatalf("expected bind-1 directory to be removed after disappearance, stat err=%v", err)
+	mounter.mu.Lock()
+	unmounted := append([]string(nil), mounter.unmounted...)
+	mounter.mu.Unlock()
+	if len(unmounted) != 1 || unmounted[0] != activeBind {
+		t.Fatalf("expected %q to be unmounted after disappearance, got %v", activeBind, unmounted)
 	}
 }
