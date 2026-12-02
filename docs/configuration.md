@@ -147,3 +147,35 @@ Run multiple independent, isolated sandboxes side-by-side—each with its own WS
   .\box.ps1 apply -Profile untrusted
   ```
 - Run `.\box.ps1 list` to inspect all configured sandbox profiles, resolved distro names, UIDs, and WSL states.
+
+---
+
+## Agent Context & Non-Destructive Instruction Sync (`agentContext`)
+
+Control whether `box-sync-context` writes sandbox instructions or skills into your agent home directories (`~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`):
+
+```json
+{
+  "agentContext": {
+    "instructionSyncMode": "skill-only",
+    "includePostureHints": true
+  }
+}
+```
+
+| Mode | Global `.md` Files (`GEMINI.md`, `CLAUDE.md`, `AGENTS.md`) | `wsl-agent-sandbox/SKILL.md` | Best For |
+|---|---|---|---|
+| `"none"` *(default in `box.json`)* | Not created; strips any prior `# >>> wsl-agent-sandbox >>>` block while preserving user text | Not created (removes prior managed `SKILL.md`) | Existing setups with custom dotfiles/configs |
+| `"skill-only"` *(set in `box.example.json`)* | Not created; strips any prior managed marker block while preserving user text | Synced to `.gemini`, `.claude`, `.codex`, `.config/opencode` | Recommended opt-in without touching global `.md` files |
+| `"pointer"` | Writes a compact ~4-line `# >>> wsl-agent-sandbox >>>` pointer block | Synced to all 4 agent skill directories | Lightweight reminder in global `.md` files |
+| `"summary"` | Writes the full environment summary inside `# >>> wsl-agent-sandbox >>>` | Synced to all 4 agent skill directories | Legacy full-context injection |
+
+- **Non-destructive guarantees**:
+  - Repository/workspace-root `CLAUDE.md`, `GEMINI.md`, and `AGENTS.md` files are **never** created or modified.
+  - Existing user content in global `.md` files is preserved verbatim; files are only removed on cleanup if they become empty after stripping the managed marker block.
+  - Symlinked or unwritable global `.md` / `SKILL.md` targets are skipped with a `stderr` warning rather than failing `.\box.ps1 apply`.
+- **In-sandbox diagnostics (`box-context`)**:
+  - `box-context` / `box-context --json` — live mounts, ports, Docker rules, and seeded credential inventory (never exposes secrets).
+  - `box-context --explain <topic>` (`--list` to list topics) — explains policy sections, inherent security risks, least-privilege alternatives, and lockdown commands.
+  - `box-context --posture` (`--audit`) — audits relaxed settings against the hardened baseline and prints remediation steps.
+  - `agentContext.includePostureHints` (`true` by default) adds a brief posture notice in `SANDBOX_CONTEXT.md`, `SKILL.md`, and `pointer` blocks whenever high or medium relaxations are active.

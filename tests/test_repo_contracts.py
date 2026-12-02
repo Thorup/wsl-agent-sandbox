@@ -494,6 +494,17 @@ class TestRepoContracts(unittest.TestCase):
                 self.assertTrue(st.get("inherentRisks"), f"Explain setting {st.get('setting')} missing inherentRisks")
                 self.assertTrue(st.get("lockdownSteps"), f"Explain setting {st.get('setting')} missing lockdownSteps")
 
+    def test_box_json_and_example_agent_context_defaults(self):
+        with open(os.path.join(REPO_ROOT, "box.json"), encoding="utf-8") as f:
+            box_cfg = json.load(f)
+        with open(os.path.join(REPO_ROOT, "box.example.json"), encoding="utf-8") as f:
+            example_cfg = json.load(f)
+
+        self.assertEqual(box_cfg.get("agentContext", {}).get("instructionSyncMode"), "none")
+        self.assertIs(box_cfg.get("agentContext", {}).get("includePostureHints"), True)
+        self.assertEqual(example_cfg.get("agentContext", {}).get("instructionSyncMode"), "skill-only")
+        self.assertIs(example_cfg.get("agentContext", {}).get("includePostureHints"), True)
+
 
 if __name__ == "__main__":
     unittest.main()
