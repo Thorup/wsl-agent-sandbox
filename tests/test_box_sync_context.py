@@ -425,6 +425,86 @@ class TestBoxSyncContext(unittest.TestCase):
         self.assertIn("egressMode=allowlist", md_strict)
         self.assertIn("`(none)`", md_strict)
 
+    @unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/dirfd semantics required")
+    def test_rejects_symlinked_dir_and_md_target_outside_agent_home(self):
+        from unittest import mock
+
+        outside_dir = os.path.join(self.root, "outside-etc")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_md = os.path.join(outside_dir, "GEMINI.md")
+        outside_secret = os.path.join(outside_dir, "shadow-secret")
+        with open(outside_md, "w", encoding="utf-8") as f:
+            f.write("OUTSIDE_SECRET_DO_NOT_TOUCH\n")
+        with open(outside_secret, "w", encoding="utf-8") as f:
+            f.write("TOP_SECRET_DATA\n")
+
+        # 1. Symlinked ~/.gemini directory pointing outside agent_home must fail closed
+        sym_gemini = os.path.join(self.agent_home, ".gemini")
+        os.symlink(outside_dir, sym_gemini)
+        outside_dir_ino = os.stat(outside_dir).st_ino
+        outside_md_ino = os.stat(outside_md).st_ino
+        dir_fchown_inos = []
+        with mock.patch("os.chown", create=True) as m_chown, mock.patch(
+            "os.fchown", side_effect=lambda fd, u, g: dir_fchown_inos.append(os.fstat(fd).st_ino), create=True
+        ):
+            with self.assertRaises(ValueError):
+                box_sync_context.read_owned_file_nofollow(
+                    os.path.join(sym_gemini, "GEMINI.md"), root_Limit=self.agent_home
+                )
+            with self.assertRaises(ValueError):
+                box_sync_context.write_owned_file(
+                    os.path.join(sym_gemini, "GEMINI.md"),
+                    "PWNED",
+                    self.policy["agentUser"]["uid"],
+                    self.policy["agentUser"]["gid"],
+                    root_Limit=self.agent_home,
+                )
+            self.assertEqual(dir_fchown_inos, [])
+            with self.assertRaises(ValueError):
+                box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+            m_chown.assert_not_called()
+            self.assertNotIn(outside_dir_ino, dir_fchown_inos)
+            self.assertNotIn(outside_md_ino, dir_fchown_inos)
+        with open(outside_md, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "OUTSIDE_SECRET_DO_NOT_TOUCH\n")
+
+        # 2. Real ~/.gemini dir with symlinked GEMINI.md -> outside secret file must fail closed
+        os.unlink(sym_gemini)
+        os.makedirs(sym_gemini, exist_ok=True)
+        sym_md = os.path.join(sym_gemini, "GEMINI.md")
+        os.symlink(outside_secret, sym_md)
+        secret_ino = os.stat(outside_secret).st_ino
+        fchown_inos = []
+
+        with mock.patch("os.chown", create=True) as m_chown, mock.patch(
+            "os.fchown", side_effect=lambda fd, u, g: fchown_inos.append(os.fstat(fd).st_ino), create=True
+        ):
+            with self.assertRaises(ValueError):
+                box_sync_context.read_owned_file_nofollow(sym_md, root_Limit=self.agent_home)
+            with self.assertRaises(ValueError):
+                box_sync_context.write_owned_file(
+                    sym_md,
+                    "OVERWRITTEN",
+                    self.policy["agentUser"]["uid"],
+                    self.policy["agentUser"]["gid"],
+                    root_Limit=self.agent_home,
+                )
+            with self.assertRaises(ValueError):
+                box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+            m_chown.assert_not_called()
+            self.assertNotIn(secret_ino, fchown_inos)
+
+        with open(outside_secret, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "TOP_SECRET_DATA\n")
+
+        # 3. Symlinked seeded-services.json -> outside secret file must also fail closed
+        os.unlink(sym_md)
+        state_file = os.path.join(self.state_dir, "seeded-services.json")
+        os.unlink(state_file)
+        os.symlink(outside_secret, state_file)
+        with self.assertRaises(ValueError):
+            box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

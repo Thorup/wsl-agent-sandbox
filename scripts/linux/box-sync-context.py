@@ -9,10 +9,13 @@ instruction, skill, or summary file.
 
 import argparse
 import datetime
+import errno
 import json
 import os
+import stat
 import sys
 import tempfile
+import time
 
 MARKER_BEGIN = "# >>> wsl-agent-sandbox >>>"
 MARKER_END = "# <<< wsl-agent-sandbox <<<"
@@ -895,43 +898,198 @@ def merge_marker_block(existing_text, block_body):
     return existing_text.rstrip() + "\n\n" + wrapped
 
 
-def write_owned_file(path, content, uid, gid, mode=0o644, dir_mode=0o755, root_Limit=None):
-    parent = os.path.dirname(path)
-    if root_Limit:
-        real_root = os.path.realpath(root_Limit)
-        # Ensure parent hierarchy exists with proper ownership
-        rel = os.path.relpath(parent, root_Limit)
-        if rel.startswith(".."):
-            raise ValueError(f"Refusing to write outside {root_Limit}: {path}")
-        cur = root_Limit
-        if rel != ".":
-            parts = rel.split(os.sep)
-            for i, part in enumerate(parts):
-                cur = os.path.join(cur, part)
-                if not os.path.exists(cur):
-                    d_mode = dir_mode if i == len(parts) - 1 else 0o755
-                    os.mkdir(cur, d_mode)
-                    if uid is not None and gid is not None:
-                        os.chown(cur, uid, gid)
-        real_parent = os.path.realpath(parent)
-        if real_parent != real_root and not real_parent.startswith(real_root + os.sep):
-            raise ValueError(f"Symlink escape detected outside {root_Limit}: {path}")
-    else:
-        os.makedirs(parent, mode=dir_mode, exist_ok=True)
+def _split_rel_parts_within(path, root_dir):
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError(f"Invalid path under {root_dir}: {path!r}")
+    norm_root = os.path.normpath(root_dir)
+    norm_path = os.path.normpath(path)
+    rel = os.path.relpath(norm_path, norm_root)
+    if rel == "..":
+        raise ValueError(f"Refusing path outside {root_dir}: {path}")
+    if rel.startswith(".." + os.sep) or os.path.isabs(rel):
+        raise ValueError(f"Refusing path outside {root_dir}: {path}")
+    if rel == ".":
+        return []
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Refusing path traversal outside {root_dir}: {path}")
+    return parts
 
+
+def _open_dir_fd_nofollow(root_dir, target_dir, create=False, dir_mode=0o755, uid=None, gid=None):
+    """Open target_dir inside root_dir via O_NOFOLLOW | O_DIRECTORY dirfd traversal."""
+    parts = _split_rel_parts_within(target_dir, root_dir)
+    dir_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+    try:
+        cur_fd = os.open(os.path.normpath(root_dir), dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlink or non-directory root {root_dir}") from exc
+        raise
+
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise ValueError(f"Root path is not a directory: {root_dir}")
+        for i, part in enumerate(parts):
+            is_last = (i == len(parts) - 1)
+            d_mode = dir_mode if is_last else 0o755
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, d_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"Refusing symlink or non-directory '{part}' under {root_dir}") from exc
+                    raise
+                if uid is not None and gid is not None:
+                    os.fchown(next_fd, uid, gid)
+                os.fchmod(next_fd, d_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"Refusing symlink or non-directory '{part}' under {root_dir}") from exc
+                raise
+            else:
+                if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                    os.close(next_fd)
+                    raise ValueError(f"Refusing non-directory '{part}' under {root_dir}")
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def read_owned_file_nofollow(path, root_Limit, max_bytes=2097152):
+    """Read UTF-8 text from a regular file inside root_Limit without following symlinks."""
+    parts = _split_rel_parts_within(path, root_Limit)
+    if not parts:
+        raise ValueError(f"Refusing to read directory root as file: {path}")
+    parent = os.path.dirname(os.path.normpath(path))
+    leaf = parts[-1]
+
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd):
+        if os.path.islink(path):
+            raise ValueError(f"Refusing symlink while reading {path}")
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read(max_bytes)
+
+    try:
+        parent_fd = _open_dir_fd_nofollow(root_Limit, parent, create=False)
+    except FileNotFoundError:
+        return None
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        try:
+            fd = os.open(leaf, open_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink while reading {path}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular file while reading {path}")
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = None
+                content = f.read(max_bytes + 1)
+                if len(content) > max_bytes:
+                    raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+                return content
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(parent_fd)
+
+
+def write_owned_file(path, content, uid, gid, mode=0o644, dir_mode=0o755, root_Limit=None):
+    parent = os.path.dirname(os.path.normpath(path))
+    if root_Limit and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd:
+        parts = _split_rel_parts_within(path, root_Limit)
+        if not parts:
+            raise ValueError(f"Refusing to write directory root as file: {path}")
+        leaf = parts[-1]
+        parent_fd = _open_dir_fd_nofollow(root_Limit, parent, create=True, dir_mode=dir_mode, uid=uid, gid=gid)
+        fd = None
+        tmp_name = None
+        try:
+            try:
+                st = os.lstat(leaf, dir_fd=parent_fd)
+                if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"Refusing to write through symlink or directory at {path}")
+            except FileNotFoundError:
+                pass
+
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            for attempt in range(16):
+                candidate = f".box-ctx-{os.getpid()}-{attempt}-{int(time.time() * 1000000)}.tmp"
+                try:
+                    fd = os.open(candidate, open_flags, mode, dir_fd=parent_fd)
+                    tmp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if fd is None:
+                raise RuntimeError(f"Failed creating unique temp file under {parent}")
+
+            try:
+                os.fchmod(fd, mode)
+                if uid is not None and gid is not None:
+                    os.fchown(fd, uid, gid)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                    fd = None
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if tmp_name is not None:
+                    try:
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            os.close(parent_fd)
+        return
+
+    if root_Limit:
+        _split_rel_parts_within(path, root_Limit)
+        if os.path.islink(path):
+            raise ValueError(f"Refusing to write through symlink at {path}")
+    os.makedirs(parent, mode=dir_mode, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".box-ctx-", dir=parent)
     try:
-        os.fchmod(fd, mode)
-        if uid is not None and gid is not None:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        if uid is not None and gid is not None and hasattr(os, "fchown"):
             os.fchown(fd, uid, gid)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-        if uid is not None and gid is not None:
-            os.chown(path, uid, gid)
-        os.chmod(path, mode)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -956,10 +1114,10 @@ def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin"):
     state_dir = os.path.join(agent_home, ".config", "wsl-agent-sandbox")
     state_file = os.path.join(state_dir, "seeded-services.json")
     seeded_state = {"services": {}}
-    if os.path.isfile(state_file):
+    raw_state = read_owned_file_nofollow(state_file, root_Limit=agent_home)
+    if raw_state is not None:
         try:
-            with open(state_file, "r", encoding="utf-8") as f:
-                seeded_state = json.load(f)
+            seeded_state = json.loads(raw_state)
         except Exception:
             seeded_state = {"services": {}}
 
@@ -1009,13 +1167,7 @@ def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin"):
         os.path.join(agent_home, ".config", "opencode", "AGENTS.md"),
     ]
     for target in md_targets:
-        existing = ""
-        if os.path.isfile(target) and not os.path.islink(target):
-            try:
-                with open(target, "r", encoding="utf-8") as f:
-                    existing = f.read()
-            except Exception:
-                existing = ""
+        existing = read_owned_file_nofollow(target, root_Limit=agent_home) or ""
         merged = merge_marker_block(existing, context_md)
         write_owned_file(target, merged, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
 
