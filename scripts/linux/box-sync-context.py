@@ -1278,10 +1278,19 @@ def build_context_summary(policy, seeded_state):
     docker_max = docker_cfg.get("maxLimits") or {}
     res_cfg = policy.get("resources") or {}
     pkgs_cfg = policy.get("packages") or {}
+    agent_ctx_cfg = policy.get("agentContext") or {}
+    sync_mode = agent_ctx_cfg.get("instructionSyncMode") or "none"
+    if sync_mode not in ("none", "skill-only", "pointer", "summary"):
+        sync_mode = "none"
+    include_posture_hints = bool(agent_ctx_cfg.get("includePostureHints", True))
 
     return {
         "distroName": distro_name,
         "agentUser": {"name": agent_name, "uid": agent_uid, "home": f"/home/{agent_name}"},
+        "agentContext": {
+            "instructionSyncMode": sync_mode,
+            "includePostureHints": include_posture_hints,
+        },
         "network": {
             "blockHostAndLan": bool(net.get("blockHostAndLan", True)),
             "egressMode": net.get("egressMode", "open"),
@@ -1320,6 +1329,36 @@ def build_context_summary(policy, seeded_state):
         "sharedFolders": shared_folders,
         "seededServices": seeded_summary,
     }
+
+
+def _evaluate_posture_counts(summary):
+    """Return (high_count, medium_count) matching box-context --posture baseline checks."""
+    net = (summary or {}).get("network") or {}
+    docker = (summary or {}).get("docker") or {}
+    shares = (summary or {}).get("sharedFolders") or []
+    res = (summary or {}).get("resources") or {}
+    high = 0
+    medium = 0
+    if net and not net.get("blockHostAndLan", True):
+        high += 1
+    if net.get("egressMode") == "open":
+        medium += 1
+    if any(s.get("mode") == "rw" for s in shares):
+        high += 1
+    if any(s.get("allowDockerBind") for s in shares):
+        medium += 1
+    if docker.get("enabled", True):
+        if not docker.get("forceLoopbackPortBindings", True):
+            high += 1
+        if docker.get("allowCapAdd"):
+            high += 1
+        if not docker.get("forceInternalNetwork", False):
+            medium += 1
+        if docker.get("allowBuildKit", True) and not docker.get("forceInternalNetwork", False) and not (docker.get("allowedRegistries") or []):
+            medium += 1
+    if not res.get("memoryMax") or not res.get("cpuQuota") or res.get("tasksMax") is None:
+        medium += 1
+    return high, medium
 
 
 def render_context_markdown(summary):
@@ -1488,6 +1527,33 @@ def render_context_markdown(summary):
 
     lines.append("")
     lines.append("> **Tip**: For detailed multi-cloud switching workflows and sandbox troubleshooting, load the **`wsl-agent-sandbox`** skill (`~/.gemini/skills/wsl-agent-sandbox/SKILL.md` / `~/.claude/skills/wsl-agent-sandbox/SKILL.md`).")
+    agent_ctx = summary.get("agentContext") or {}
+    if agent_ctx.get("includePostureHints", True):
+        high_cnt, med_cnt = _evaluate_posture_counts(summary)
+        if high_cnt > 0 or med_cnt > 0:
+            lines.append("")
+            lines.append(
+                f"> **Security Posture Notice**: `box-context --posture` detected "
+                f"{high_cnt} high and {med_cnt} medium relaxation(s) "
+                f"relative to the hardened baseline. Run `box-context --posture` to review risks and lockdown options."
+            )
+    return "\n".join(lines) + "\n"
+
+
+def render_pointer_markdown(summary):
+    agent = summary["agentUser"]
+    lines = [
+        "# wsl-agent-sandbox Environment",
+        f"- Running inside `wsl-agent-sandbox` as non-root `{agent['name']}` (no `sudo`; `/mnt/c` disabled).",
+        "- Run `box-context` (`box-context --json` / `box-context --posture`) or load the `wsl-agent-sandbox` skill (`~/.gemini/skills/wsl-agent-sandbox/SKILL.md` / `~/.claude/skills/wsl-agent-sandbox/SKILL.md` / `~/.codex/skills/wsl-agent-sandbox/SKILL.md` / `~/.config/opencode/skills/wsl-agent-sandbox/SKILL.md`) for active mounts, ports, profiles, and lockdown guidance.",
+    ]
+    agent_ctx = summary.get("agentContext") or {}
+    if agent_ctx.get("includePostureHints", True):
+        high_cnt, med_cnt = _evaluate_posture_counts(summary)
+        if high_cnt > 0 or med_cnt > 0:
+            lines.append(
+                f"- **Posture notice**: {high_cnt} high / {med_cnt} medium baseline relaxation(s) active (`box-context --posture`)."
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1564,6 +1630,26 @@ def merge_marker_block(existing_text, block_body):
             end_idx += 1
         return existing_text[:start_idx] + wrapped + existing_text[end_idx:]
     return existing_text.rstrip() + "\n\n" + wrapped
+
+
+def strip_marker_block(existing_text):
+    if not existing_text:
+        return ""
+    if MARKER_BEGIN not in existing_text or MARKER_END not in existing_text:
+        return existing_text
+    start_idx = existing_text.index(MARKER_BEGIN)
+    end_idx = existing_text.index(MARKER_END) + len(MARKER_END)
+    if end_idx < len(existing_text) and existing_text[end_idx] == "\n":
+        end_idx += 1
+    before = existing_text[:start_idx]
+    after = existing_text[end_idx:]
+    if not before.strip() and not after.strip():
+        return ""
+    if not after.strip():
+        return before.rstrip("\n") + "\n"
+    if before.endswith("\n\n") and after.startswith("\n"):
+        return before[:-1] + after
+    return before + after
 
 
 def _split_rel_parts_within(path, root_dir):
@@ -1682,6 +1768,42 @@ def read_owned_file_nofollow(path, root_Limit, max_bytes=2097152):
                     os.close(fd)
                 except OSError:
                     pass
+    finally:
+        os.close(parent_fd)
+
+
+def _remove_agent_file_safe(path, root_Limit):
+    """Remove a regular file inside root_Limit without following symlinks. Returns True if removed."""
+    parts = _split_rel_parts_within(path, root_Limit)
+    if not parts:
+        raise ValueError(f"Refusing to remove directory root: {path}")
+    parent = os.path.dirname(os.path.normpath(path))
+    leaf = parts[-1]
+
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd):
+        if os.path.islink(path):
+            raise ValueError(f"Refusing symlink while removing {path}")
+        if not os.path.exists(path):
+            return False
+        if not os.path.isfile(path):
+            raise ValueError(f"Refusing non-regular file while removing {path}")
+        os.unlink(path)
+        return True
+
+    try:
+        parent_fd = _open_dir_fd_nofollow(root_Limit, parent, create=False)
+    except FileNotFoundError:
+        return False
+
+    try:
+        try:
+            st = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing symlink or non-regular file while removing {path}")
+        os.unlink(leaf, dir_fd=parent_fd)
+        return True
     finally:
         os.close(parent_fd)
 
@@ -1829,26 +1951,63 @@ def sync_all(policy_path, agent_home_override="", bin_dir="/usr/local/bin", stat
         root_Limit=agent_home,
     )
 
-    # 3. Update marker-delimited blocks in global agent instruction files
+    # 3. Handle global agent instruction files & SKILL.md according to agentContext.instructionSyncMode
+    sync_mode = (summary.get("agentContext") or {}).get("instructionSyncMode", "none")
+
     md_targets = [
         os.path.join(agent_home, ".gemini", "GEMINI.md"),
         os.path.join(agent_home, ".claude", "CLAUDE.md"),
         os.path.join(agent_home, ".codex", "AGENTS.md"),
         os.path.join(agent_home, ".config", "opencode", "AGENTS.md"),
     ]
-    for target in md_targets:
-        existing = read_owned_file_nofollow(target, root_Limit=agent_home) or ""
-        merged = merge_marker_block(existing, context_md)
-        write_owned_file(target, merged, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
-
-    # 4. Write supplementary SKILL.md files for Gemini/Antigravity, Claude Code, and Codex
     skill_targets = [
         os.path.join(agent_home, ".gemini", "skills", "wsl-agent-sandbox", "SKILL.md"),
         os.path.join(agent_home, ".claude", "skills", "wsl-agent-sandbox", "SKILL.md"),
         os.path.join(agent_home, ".codex", "skills", "wsl-agent-sandbox", "SKILL.md"),
+        os.path.join(agent_home, ".config", "opencode", "skills", "wsl-agent-sandbox", "SKILL.md"),
     ]
-    for starget in skill_targets:
-        write_owned_file(starget, skill_md, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
+
+    if sync_mode in ("none", "skill-only"):
+        for target in md_targets:
+            try:
+                existing = read_owned_file_nofollow(target, root_Limit=agent_home)
+                if existing is None:
+                    continue
+                stripped = strip_marker_block(existing)
+                if stripped == existing:
+                    continue
+                if stripped == "":
+                    _remove_agent_file_safe(target, root_Limit=agent_home)
+                else:
+                    write_owned_file(target, stripped, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
+            except (ValueError, PermissionError, OSError) as exc:
+                print(f"box-sync-context: warning: skipping {target}: {exc}", file=sys.stderr)
+    else:
+        block_md = render_pointer_markdown(summary) if sync_mode == "pointer" else context_md
+        for target in md_targets:
+            try:
+                existing = read_owned_file_nofollow(target, root_Limit=agent_home) or ""
+                merged = merge_marker_block(existing, block_md)
+                write_owned_file(target, merged, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
+            except (ValueError, PermissionError, OSError) as exc:
+                print(f"box-sync-context: warning: skipping {target}: {exc}", file=sys.stderr)
+
+    if sync_mode == "none":
+        for starget in skill_targets:
+            try:
+                if _remove_agent_file_safe(starget, root_Limit=agent_home):
+                    try:
+                        os.rmdir(os.path.dirname(starget))
+                    except OSError:
+                        pass
+            except (ValueError, PermissionError, OSError) as exc:
+                print(f"box-sync-context: warning: skipping {starget}: {exc}", file=sys.stderr)
+    else:
+        for starget in skill_targets:
+            try:
+                write_owned_file(starget, skill_md, agent_uid, agent_gid, mode=0o644, dir_mode=0o755, root_Limit=agent_home)
+            except (ValueError, PermissionError, OSError) as exc:
+                print(f"box-sync-context: warning: skipping {starget}: {exc}", file=sys.stderr)
 
 
 def main():

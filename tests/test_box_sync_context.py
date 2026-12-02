@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -162,6 +164,10 @@ class TestBoxSyncContext(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_sync_generates_instructions_skills_and_preserves_custom_markdown(self):
+        policy = dict(self.policy, agentContext={"instructionSyncMode": "summary"})
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+
         gemini_md = os.path.join(self.agent_home, ".gemini", "GEMINI.md")
         os.makedirs(os.path.dirname(gemini_md), exist_ok=True)
         with open(gemini_md, "w", encoding="utf-8") as f:
@@ -181,6 +187,7 @@ class TestBoxSyncContext(unittest.TestCase):
             os.path.join(".gemini", "skills", "wsl-agent-sandbox", "SKILL.md"),
             os.path.join(".claude", "skills", "wsl-agent-sandbox", "SKILL.md"),
             os.path.join(".codex", "skills", "wsl-agent-sandbox", "SKILL.md"),
+            os.path.join(".config", "opencode", "skills", "wsl-agent-sandbox", "SKILL.md"),
         ):
             skill_path = os.path.join(self.agent_home, rel_skill)
             self.assertTrue(os.path.isfile(skill_path), f"Missing {skill_path}")
@@ -438,6 +445,10 @@ class TestBoxSyncContext(unittest.TestCase):
     def test_rejects_symlinked_dir_and_md_target_outside_agent_home(self):
         from unittest import mock
 
+        policy = dict(self.policy, agentContext={"instructionSyncMode": "summary"})
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(policy, f)
+
         outside_dir = os.path.join(self.root, "outside-etc")
         os.makedirs(outside_dir, exist_ok=True)
         outside_md = os.path.join(outside_dir, "GEMINI.md")
@@ -469,15 +480,17 @@ class TestBoxSyncContext(unittest.TestCase):
                     root_Limit=self.agent_home,
                 )
             self.assertEqual(dir_fchown_inos, [])
-            with self.assertRaises(ValueError):
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
                 box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+            self.assertIn("warning: skipping", stderr_buf.getvalue())
             m_chown.assert_not_called()
             self.assertNotIn(outside_dir_ino, dir_fchown_inos)
             self.assertNotIn(outside_md_ino, dir_fchown_inos)
         with open(outside_md, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "OUTSIDE_SECRET_DO_NOT_TOUCH\n")
 
-        # 2. Real ~/.gemini dir with symlinked GEMINI.md -> outside secret file must fail closed
+        # 2. Real ~/.gemini dir with symlinked GEMINI.md -> outside secret file skips safely
         os.unlink(sym_gemini)
         os.makedirs(sym_gemini, exist_ok=True)
         sym_md = os.path.join(sym_gemini, "GEMINI.md")
@@ -498,8 +511,10 @@ class TestBoxSyncContext(unittest.TestCase):
                     self.policy["agentUser"]["gid"],
                     root_Limit=self.agent_home,
                 )
-            with self.assertRaises(ValueError):
+            stderr_buf2 = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf2):
                 box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+            self.assertIn("warning: skipping", stderr_buf2.getvalue())
             m_chown.assert_not_called()
             self.assertNotIn(secret_ino, fchown_inos)
 
@@ -792,6 +807,96 @@ class TestBoxSyncContext(unittest.TestCase):
         ).stdout
         self.assertIn("HIGH Findings", md_posture)
         self.assertIn("Lockdown", md_posture)
+
+    def test_instruction_sync_mode_none_default_is_non_destructive_and_cleans_managed_blocks(self):
+        claude_md = os.path.join(self.agent_home, ".claude", "CLAUDE.md")
+        os.makedirs(os.path.dirname(claude_md), exist_ok=True)
+        custom_claude = "# Custom CLAUDE.md\nDo not overwrite me.\n"
+        with open(claude_md, "w", encoding="utf-8") as f:
+            f.write(custom_claude)
+
+        # Default policy omits agentContext -> defaults to "none"
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        with open(claude_md, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), custom_claude)
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".gemini", "GEMINI.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".codex", "AGENTS.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".gemini", "skills", "wsl-agent-sandbox", "SKILL.md")))
+        self.assertTrue(os.path.isfile(os.path.join(self.state_dir, "context-summary.json")))
+
+        # Enable summary mode, then revert to "none" -> strips managed markers & removes SKILL.md
+        summary_policy = dict(self.policy, agentContext={"instructionSyncMode": "summary"})
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(summary_policy, f)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+        self.assertTrue(os.path.isfile(os.path.join(self.agent_home, ".codex", "AGENTS.md")))
+        self.assertTrue(os.path.isfile(os.path.join(self.agent_home, ".config", "opencode", "skills", "wsl-agent-sandbox", "SKILL.md")))
+
+        none_policy = dict(self.policy, agentContext={"instructionSyncMode": "none"})
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(none_policy, f)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        with open(claude_md, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), custom_claude)
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".codex", "AGENTS.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".config", "opencode", "skills", "wsl-agent-sandbox", "SKILL.md")))
+
+    def test_instruction_sync_mode_skill_only_writes_skills_including_opencode_and_strips_md_markers(self):
+        gemini_md = os.path.join(self.agent_home, ".gemini", "GEMINI.md")
+        os.makedirs(os.path.dirname(gemini_md), exist_ok=True)
+        with open(gemini_md, "w", encoding="utf-8") as f:
+            f.write(
+                "# User Header\n\n"
+                f"{box_sync_context.MARKER_BEGIN}\nold managed block\n{box_sync_context.MARKER_END}\n"
+            )
+
+        skill_only_policy = dict(self.policy, agentContext={"instructionSyncMode": "skill-only"})
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(skill_only_policy, f)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        with open(gemini_md, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# User Header\n")
+        self.assertFalse(os.path.exists(os.path.join(self.agent_home, ".claude", "CLAUDE.md")))
+        for rel_skill in (
+            os.path.join(".gemini", "skills", "wsl-agent-sandbox", "SKILL.md"),
+            os.path.join(".claude", "skills", "wsl-agent-sandbox", "SKILL.md"),
+            os.path.join(".codex", "skills", "wsl-agent-sandbox", "SKILL.md"),
+            os.path.join(".config", "opencode", "skills", "wsl-agent-sandbox", "SKILL.md"),
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(self.agent_home, rel_skill)))
+
+    def test_instruction_sync_mode_pointer_and_include_posture_hints(self):
+        relaxed = dict(
+            self.policy,
+            network={"blockHostAndLan": False, "egressMode": "open", "allowedHostPorts": []},
+            agentContext={"instructionSyncMode": "pointer", "includePostureHints": True},
+        )
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(relaxed, f)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        claude_md = os.path.join(self.agent_home, ".claude", "CLAUDE.md")
+        with open(claude_md, "r", encoding="utf-8") as f:
+            pointer_text = f.read()
+        self.assertIn("box-context", pointer_text)
+        self.assertIn("Posture notice", pointer_text)
+        self.assertLess(len(pointer_text.splitlines()), 10)
+
+        with open(os.path.join(self.state_dir, "SANDBOX_CONTEXT.md"), "r", encoding="utf-8") as f:
+            self.assertIn("Security Posture Notice", f.read())
+
+        relaxed["agentContext"] = {"instructionSyncMode": "pointer", "includePostureHints": False}
+        with open(self.policy_path, "w", encoding="utf-8") as f:
+            json.dump(relaxed, f)
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+        with open(claude_md, "r", encoding="utf-8") as f:
+            self.assertNotIn("Posture notice", f.read())
+        with open(os.path.join(self.state_dir, "SANDBOX_CONTEXT.md"), "r", encoding="utf-8") as f:
+            self.assertNotIn("Security Posture Notice", f.read())
 
 
 if __name__ == "__main__":

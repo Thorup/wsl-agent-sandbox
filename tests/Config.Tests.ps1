@@ -1415,6 +1415,49 @@ function Invoke-Init { param(`$Config, [switch]`$SaveGolden) `$script:resetSaved
 Assert-True "box.ps1 reset -Full without -SaveGolden passes SaveGolden=$false" ((& $runResetHarness $true $false) -eq $false)
 Assert-True "box.ps1 reset -Full -SaveGolden passes SaveGolden=$true" ((& $runResetHarness $true $true) -eq $true)
 
+# agentContext config validation tests
+$repoBoxJson = Get-Content -LiteralPath (Join-Path $RepoRoot 'box.json') -Raw | ConvertFrom-Json
+Assert-True "box.json defaults agentContext.instructionSyncMode to 'none'" ($repoBoxJson.agentContext.instructionSyncMode -eq 'none' -and $repoBoxJson.agentContext.includePostureHints -eq $true)
+
+$repoBoxExample = Get-Content -LiteralPath (Join-Path $RepoRoot 'box.example.json') -Raw | ConvertFrom-Json
+Assert-True "box.example.json sets agentContext.instructionSyncMode to 'skill-only'" ($repoBoxExample.agentContext.instructionSyncMode -eq 'skill-only' -and $repoBoxExample.agentContext.includePostureHints -eq $true)
+
+foreach ($validMode in @('none', 'skill-only', 'pointer', 'summary')) {
+    $cloneAc = ($baseCfg | ConvertTo-Json -Depth 15 | ConvertFrom-Json)
+    $cloneAc | Add-Member -NotePropertyName 'agentContext' -NotePropertyValue ([PSCustomObject]@{
+        instructionSyncMode = $validMode
+        includePostureHints = $false
+    }) -Force
+    Assert-BoxConfigValid -Config $cloneAc
+    Assert-True "Assert-BoxConfigValid accepts agentContext.instructionSyncMode='$validMode'" ($true)
+}
+
+Assert-Throws "Rejects invalid agentContext.instructionSyncMode" {
+    $badAc = ($baseCfg | ConvertTo-Json -Depth 15 | ConvertFrom-Json)
+    $badAc | Add-Member -NotePropertyName 'agentContext' -NotePropertyValue ([PSCustomObject]@{
+        instructionSyncMode = 'invalid-mode'
+    }) -Force
+    Assert-BoxConfigValid -Config $badAc
+} 'agentContext\.instructionSyncMode'
+
+Assert-Throws "Rejects non-boolean agentContext.includePostureHints" {
+    $badHints = ($baseCfg | ConvertTo-Json -Depth 15 | ConvertFrom-Json)
+    $badHints | Add-Member -NotePropertyName 'agentContext' -NotePropertyValue ([PSCustomObject]@{
+        instructionSyncMode = 'none'
+        includePostureHints = 'yes'
+    }) -Force
+    Assert-BoxConfigValid -Config $badHints
+} 'agentContext\.includePostureHints'
+
+Assert-Throws "Rejects unknown property under agentContext" {
+    $badExtra = ($baseCfg | ConvertTo-Json -Depth 15 | ConvertFrom-Json)
+    $badExtra | Add-Member -NotePropertyName 'agentContext' -NotePropertyValue ([PSCustomObject]@{
+        instructionSyncMode = 'none'
+        unknownField        = $true
+    }) -Force
+    Assert-BoxConfigValid -Config $badExtra
+} 'agentContext'
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
