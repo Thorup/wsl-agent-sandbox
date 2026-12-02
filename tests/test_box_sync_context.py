@@ -650,6 +650,56 @@ class TestBoxSyncContext(unittest.TestCase):
         self.assertIn("`proxyInject`, TTL until `2026-12-03T00:00:00Z`", md_out)
         self.assertIn("`env`**: Seeded and active (no TTL)", md_out)
 
+    def test_box_context_explain_topics_and_risk_guidance(self):
+        box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+        env = dict(os.environ, HOME=self.agent_home)
+        box_ctx_bin = os.path.join(self.bin_dir, "box-context")
+
+        list_out = subprocess.run(
+            [sys.executable, box_ctx_bin, "--explain", "--list", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        topics = [t["topic"] for t in json.loads(list_out)["topics"]]
+        for expected in ("network", "docker", "shared-folders", "secrets", "tools", "resources", "wsl-isolation"):
+            self.assertIn(expected, topics)
+
+        net_md = subprocess.run(
+            [sys.executable, box_ctx_bin, "--explain", "network"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("Inherent Security Risks", net_md)
+        self.assertIn("Safest Alternative First", net_md)
+        self.assertIn("Lockdown / Revert", net_md)
+        self.assertIn("Ollama", net_md)
+
+        docker_json = json.loads(
+            subprocess.run(
+                [sys.executable, box_ctx_bin, "--explain", "docker", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(docker_json["schemaSection"], "docker")
+        self.assertIn("allowBindPrefixes", docker_json["schemaKeys"])
+        self.assertTrue(docker_json["liveState"]["enabled"])
+
+        bad_proc = subprocess.run(
+            [sys.executable, box_ctx_bin, "--explain", "nonexistent-topic"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("Unknown --explain topic", bad_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
