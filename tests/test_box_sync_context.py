@@ -196,6 +196,13 @@ class TestBoxSyncContext(unittest.TestCase):
             self.assertTrue(skill_text.startswith("---\nname: wsl-agent-sandbox\n"))
             frontmatter = skill_text.split("---\n", 2)[1]
             self.assertIn("use-github", frontmatter)
+            self.assertIn("least-privilege", frontmatter)
+            self.assertIn("box-context --explain", skill_text)
+            self.assertIn("box-context --posture", skill_text)
+            self.assertIn("Advisory & Security Protocol", skill_text)
+            self.assertIn("Quick Error-to-Topic Triage", skill_text)
+            self.assertIn("clear-secrets", skill_text)
+            self.assertIn("box.local.json", skill_text)
             self.assertIn("use-gcloud <name-or-project-id>", skill_text)
             self.assertIn("use-aws <profile-name>", skill_text)
 
