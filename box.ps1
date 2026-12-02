@@ -1544,6 +1544,28 @@ done
 for _ in 1 2 3 4; do
   ip -6 rule del pref 0 to ::1/128 uidrange "${agentUid}-${agentUid}" lookup local 2>/dev/null || break
 done
+has_other_mangle=0
+for tbl in `$(nft list tables inet 2>/dev/null | awk '{print `$3}' || true); do
+  case "`$tbl" in
+    wsl_agent_sandbox_[0-9]*)
+      if nft list table inet "`$tbl" 2>/dev/null | grep -q 'chain mangle_output'; then
+        has_other_mangle=1
+        break
+      fi
+      ;;
+  esac
+done
+if [ "`$has_other_mangle" -eq 0 ]; then
+  nft delete table inet wsl_agent_sandbox_shared 2>/dev/null || true
+  for mark in 0x00002604/0x00002604 0x00002604; do
+    for _ in 1 2 3 4; do
+      ip -4 rule del pref 0 to 127.0.0.0/8 fwmark "`$mark" lookup 127 2>/dev/null || break
+    done
+    for _ in 1 2 3 4; do
+      ip -6 rule del pref 0 to ::1/128 fwmark "`$mark" lookup 127 2>/dev/null || break
+    done
+  done
+fi
 for BIND_DIR in "/run/box-root/mnt-wsl/box-binds/${distro}" "/mnt/wsl/box-binds/${distro}"; do
   if [ -d "`$BIND_DIR" ]; then
     findmnt -rn -o TARGET -R "`$BIND_DIR" 2>/dev/null | sort -r | while IFS= read -r mp; do

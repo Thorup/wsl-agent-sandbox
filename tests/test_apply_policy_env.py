@@ -335,14 +335,68 @@ class TestBoxHardeningMaintenanceEgress(unittest.TestCase):
                         self.assertTrue(calls[0].startswith("-c -f "), calls)
                     else:
                         ns["install_nftables_rules"](conf_file, "table inet wsl_agent_sandbox_26040 {}\n")
+                        with open(conf_file, encoding="utf-8") as lf_conf:
+                            written_conf = lf_conf.read()
+                        self.assertIn("table inet wsl_agent_sandbox_26040 {}\nflush table inet wsl_agent_sandbox_26040\n", written_conf)
                         with open(nft_log, encoding="utf-8") as lf:
                             calls = lf.read().splitlines()
-                        self.assertGreaterEqual(len(calls), 3, calls)
+                        self.assertGreaterEqual(len(calls), 2, calls)
                         self.assertTrue(calls[0].startswith("-c -f "), calls)
-                        self.assertTrue(any(c.startswith("delete table inet wsl_agent_sandbox_26040") for c in calls[1:-1]))
+                        self.assertFalse(any(c.startswith("delete table inet wsl_agent_sandbox_26040") for c in calls), calls)
                         self.assertTrue(calls[-1].startswith("-f "), calls)
                 finally:
                     os.environ["PATH"] = orig_path
+
+    def test_mangle_output_scopes_skuid_first_and_uses_bitmasked_marks(self):
+        import ast
+        import re
+
+        with open(BOX_HARDENING_SH, encoding="utf-8") as f:
+            hardening_sh = f.read()
+        match = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF\b", hardening_sh, re.DOTALL)
+        self.assertIsNotNone(match)
+        header_part = match.group(1).split("# --- A.", 1)[0]
+        tree = ast.parse(header_part, filename=BOX_HARDENING_SH)
+        kept = [
+            node
+            for node in tree.body
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+            or (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id.isupper() for t in node.targets)
+            )
+        ]
+        mod_ast = ast.Module(body=kept, type_ignores=[])
+        ast.fix_missing_locations(mod_ast)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resolv_path = os.path.join(tmpdir, "resolv.conf")
+            host_ips_path = os.path.join(tmpdir, "host_ips.txt")
+            with open(resolv_path, "w", encoding="utf-8") as f:
+                f.write("nameserver 10.255.255.254\n")
+            with open(host_ips_path, "w", encoding="utf-8") as f:
+                f.write("192.168.1.50\n")
+            ns = {
+                "agent_uid": 26040,
+                "resolv_conf_path": resolv_path,
+                "host_ips_file": host_ips_path,
+                "maintenance_egress_open": False,
+                "policy": {
+                    "network": {
+                        "blockHostAndLan": True,
+                        "allowedHostPorts": [{"port": 8080, "protocol": "tcp"}],
+                    }
+                },
+            }
+            exec(compile(mod_ast, BOX_HARDENING_SH, "exec"), ns)
+            nft_text, _, _ = ns["render_nftables_rules"](has_loopback0=True, probe_log_support=False)
+            mangle_match = re.search(r"chain mangle_output \{(.*?)\n    \}", nft_text, re.DOTALL)
+            self.assertIsNotNone(mangle_match, nft_text)
+            mangle_body = mangle_match.group(1)
+            skuid_pos = mangle_body.find("meta skuid != 26040 accept")
+            ct_pos = mangle_body.find("ct mark & 0x00002604 == 0x00002604 meta mark set meta mark | 0x00002604 accept")
+            self.assertGreater(skuid_pos, -1, mangle_body)
+            self.assertGreater(ct_pos, skuid_pos, mangle_body)
+            self.assertIn("tcp dport { 8080 } meta mark set meta mark | 0x00002604 accept", mangle_body)
 
     def test_scripts_ordering_and_proxy_unset_contracts(self):
         with open(APPLY_POLICY_SH, encoding="utf-8") as f:
