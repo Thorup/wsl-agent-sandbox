@@ -2019,7 +2019,8 @@ def seed_ssh(cfg, prev_meta):
         eff_fa = global_forward_agent if h_fa is None else bool(h_fa)
         hosts_lines.append(f"  ForwardAgent {'yes' if eff_fa else 'no'}")
 
-        eff_shkc = h.get("strictHostKeyChecking") or global_shkc or ("yes" if has_known_hosts else "accept-new")
+        host_covered = known_hosts_covers_host(cleaned_kh, h["hostName"], h.get("port"))
+        eff_shkc = h.get("strictHostKeyChecking") or global_shkc or ("yes" if host_covered else "accept-new")
         hosts_lines.append(f"  StrictHostKeyChecking {eff_shkc}")
 
         if has_known_hosts:

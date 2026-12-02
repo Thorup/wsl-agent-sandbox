@@ -607,6 +607,41 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         with open(self.cred_proxy_path, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), self.secret_payload)
 
+    def test_seed_ssh_uses_per_host_known_hosts_covers_host_parity(self):
+        ns = self._load_ns()
+        ns["SSH_MANAGED_DIR"] = os.path.join(ns["SSH_DIR"], "wsl-agent-sandbox")
+        ns["SSH_KNOWN_HOSTS_FILE"] = os.path.join(ns["SSH_MANAGED_DIR"], "known_hosts")
+
+        ssh_cfg = {
+            "knownHosts": [
+                "pinned.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedHostKey",
+                "[port.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICustomPortKey",
+            ],
+            "hosts": [
+                {"name": "pinned", "hostName": "pinned.example.com", "user": "alice"},
+                {"name": "unpinned", "hostName": "unpinned.example.com", "user": "bob"},
+                {"name": "custom-port", "hostName": "port.example.com", "port": 2222},
+                {"name": "default-port", "hostName": "port.example.com", "port": 22},
+                {"name": "override", "hostName": "unpinned.example.com", "strictHostKeyChecking": "no"},
+            ],
+        }
+        with mock.patch("os.chown", create=True), mock.patch("os.fchown", create=True):
+            ns["seed_ssh"](ssh_cfg, None)
+
+        with open(ns["SSH_CONFIG_FILE"], "r", encoding="utf-8") as f:
+            cfg_text = f.read()
+
+        def extract_host_block(alias):
+            m = re.search(rf"(?ms)^Host {re.escape(alias)}\n(.*?)(?=^Host |\n# ---|\Z)", cfg_text)
+            self.assertIsNotNone(m, f"Missing Host block for {alias}")
+            return m.group(1)
+
+        self.assertIn("StrictHostKeyChecking yes", extract_host_block("pinned"))
+        self.assertIn("StrictHostKeyChecking accept-new", extract_host_block("unpinned"))
+        self.assertIn("StrictHostKeyChecking yes", extract_host_block("custom-port"))
+        self.assertIn("StrictHostKeyChecking accept-new", extract_host_block("default-port"))
+        self.assertIn("StrictHostKeyChecking no", extract_host_block("override"))
+
 
 if __name__ == "__main__":
     unittest.main()
