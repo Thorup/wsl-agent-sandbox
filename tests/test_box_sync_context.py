@@ -905,6 +905,53 @@ class TestBoxSyncContext(unittest.TestCase):
         with open(os.path.join(self.state_dir, "SANDBOX_CONTEXT.md"), "r", encoding="utf-8") as f:
             self.assertNotIn("Security Posture Notice", f.read())
 
+    def test_mode_transitions_preserve_custom_global_md_byte_for_byte_and_never_touch_workspace_root(self):
+        global_custom = {
+            os.path.join(self.agent_home, ".claude", "CLAUDE.md"): "# User Global Claude\nKeep custom rule 1.\n",
+            os.path.join(self.agent_home, ".gemini", "GEMINI.md"): "# User Global Gemini\nKeep custom rule 2.\n",
+            os.path.join(self.agent_home, ".codex", "AGENTS.md"): "# User Global Codex\nKeep custom rule 3.\n",
+            os.path.join(self.agent_home, ".config", "opencode", "AGENTS.md"): "# User Global OpenCode\nKeep custom rule 4.\n",
+        }
+        for path, text in global_custom.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        workspace_dir = os.path.join(self.root, "workspace-repo")
+        os.makedirs(workspace_dir, exist_ok=True)
+        workspace_files = {
+            os.path.join(workspace_dir, "CLAUDE.md"): "# Repo CLAUDE\nDo not modify.\n",
+            os.path.join(workspace_dir, "GEMINI.md"): "# Repo GEMINI\nDo not modify.\n",
+            os.path.join(workspace_dir, "AGENTS.md"): "# Repo AGENTS\nDo not modify.\n",
+        }
+        for path, text in workspace_files.items():
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(workspace_dir)
+            for mode in ("none", "summary", "pointer", "skill-only", "none"):
+                pol = dict(self.policy, agentContext={"instructionSyncMode": mode})
+                with open(self.policy_path, "w", encoding="utf-8") as f:
+                    json.dump(pol, f)
+                box_sync_context.sync_all(self.policy_path, agent_home_override=self.agent_home, bin_dir=self.bin_dir)
+
+                for wpath, wtext in workspace_files.items():
+                    with open(wpath, "r", encoding="utf-8") as f:
+                        self.assertEqual(f.read(), wtext, f"Workspace file {wpath} altered in mode={mode}")
+
+                for gpath, gtext in global_custom.items():
+                    with open(gpath, "r", encoding="utf-8") as f:
+                        content = f.read()
+                    if mode in ("none", "skill-only"):
+                        self.assertEqual(content, gtext, f"Custom global file {gpath} changed in mode={mode}")
+                    else:
+                        self.assertIn(gtext.strip(), content)
+                        self.assertIn(box_sync_context.MARKER_BEGIN, content)
+        finally:
+            os.chdir(prev_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

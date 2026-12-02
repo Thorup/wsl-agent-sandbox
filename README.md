@@ -82,10 +82,10 @@ Everything in `wsl-agent-sandbox` is documented in focused guides so you only re
 
 | Guide | What You'll Find |
 | :--- | :--- |
-| **[Getting Started & IDE Setup](docs/getting-started.md)** | Prerequisites, Scoop global install, VS Code / Antigravity Remote-WSL, Windows Terminal profile, supported AI agents, and automatic agent context (`SKILL.md` & `box-context`). |
-| **[Configuration & Networking](docs/configuration.md)** | `box.json` & `box.local.json` deep-merge, shared folders (`ro`/`rw`), Windows port-forwards (NAT vs. Mirrored matrix), domain egress allowlists, 24 built-in tool toggles, and multi-box `-Profile` isolation. |
+| **[Getting Started & IDE Setup](docs/getting-started.md)** | Prerequisites, Scoop global install, VS Code / Antigravity Remote-WSL, Windows Terminal profile, supported AI agents, and opt-in non-destructive agent context (`agentContext`, `SKILL.md`, & `box-context`). |
+| **[Configuration & Networking](docs/configuration.md)** | `box.json` & `box.local.json` deep-merge, `agentContext` sync modes (`none` default, `skill-only` opt-in), shared folders (`ro`/`rw`), Windows port-forwards (NAT vs. Mirrored matrix), domain egress allowlists, 24 built-in tool toggles, and multi-box `-Profile` isolation. |
 | **[Secrets & Cloud Auth](docs/secrets.md)** | Central Windows `secrets.json`, 14 supported CLI services, password manager & cloud vault URIs (`op://`, `bw://`, `dpapi://`, `azkv://`, `awssm://`, `gcpsm://`), L7 `proxyInject`, SSH `agent-proxy`, TTLs, and `use-gcloud` / `use-aws` / `use-github`. |
-| **[Security Architecture](docs/security-architecture.md)** | Full containment boundary matrix, `nftables` & mirrored `loopback0` rules, `docker-policy-proxy` protections, BuildKit & `host.docker.internal` advisories, systemd resource quotas, `verify`, and `audit` logs. |
+| **[Security Architecture](docs/security-architecture.md)** | Full containment boundary matrix, `nftables` & mirrored `loopback0` rules, `docker-policy-proxy` protections, BuildKit & `host.docker.internal` advisories, systemd resource quotas, `box-context --posture` / `--explain`, `verify`, and `audit` logs. |
 | **[CLI Command Reference](docs/cli-reference.md)** | Complete reference for all `box.ps1` commands, flags, snapshots/resets, `doctor`, `upgrade`, `compact`, and multi-profile workflows. |
 
 ---
