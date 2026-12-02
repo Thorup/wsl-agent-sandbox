@@ -507,6 +507,13 @@ class TestRepoContracts(unittest.TestCase):
             self.assertIn("systemd-resolved.service", content, f"{name} must mask systemd-resolved.service")
             self.assertIn("systemctl mask", content, f"{name} must call systemctl mask on systemd-resolved units")
 
+        # Invoke-Doctor must check systemd-resolved contention and CGNAT 100.64.0.0/10 overlap (#276)
+        doctor_match = re.search(r"function Invoke-Doctor\s*\{(.*?)\n\}", box_ps1, re.DOTALL)
+        self.assertIsNotNone(doctor_match, "Could not locate Invoke-Doctor in box.ps1")
+        doctor_body = doctor_match.group(1)
+        self.assertIn("systemd-resolved.service", doctor_body, "Invoke-Doctor must check systemd-resolved.service")
+        self.assertIn("100.64.0.0/10", doctor_body, "Invoke-Doctor must check 100.64.0.0/10 VPN/CGNAT overlap")
+
     def test_box_context_explain_catalog_matches_box_schema(self):
         import importlib.util
 
