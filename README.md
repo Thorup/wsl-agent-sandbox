@@ -86,6 +86,7 @@ Everything in `wsl-agent-sandbox` is documented in focused guides so you only re
 | **[Configuration & Networking](docs/configuration.md)** | `box.json` & `box.local.json` deep-merge, `agentContext` sync modes (`none` default, `skill-only` opt-in), shared folders (`ro`/`rw`), Windows port-forwards (NAT vs. Mirrored matrix), domain egress allowlists, 24 built-in tool toggles, and multi-box `-Profile` isolation. |
 | **[Secrets & Cloud Auth](docs/secrets.md)** | Central Windows `secrets.json`, 14 supported CLI services, password manager & cloud vault URIs (`op://`, `bw://`, `dpapi://`, `azkv://`, `awssm://`, `gcpsm://`), L7 `proxyInject`, SSH `agent-proxy`, TTLs, and `use-gcloud` / `use-aws` / `use-github`. |
 | **[Security Architecture](docs/security-architecture.md)** | Full containment boundary matrix, `nftables` & mirrored `loopback0` rules, `docker-policy-proxy` protections, BuildKit & `host.docker.internal` advisories, systemd resource quotas, `box-context --posture` / `--explain`, `verify`, and `audit` logs. |
+| **[Network, VPN & Docker Diagnostics](docs/network-vpn-diagnostics.md)** | Plain-language 2-minute checks and decision table for multi-VPN, `localhost`, Docker Desktop, and multi-WSL troubleshooting. |
 | **[CLI Command Reference](docs/cli-reference.md)** | Complete reference for all `box.ps1` commands, flags, snapshots/resets, `doctor`, `upgrade`, `compact`, and multi-profile workflows. |
 
 ---

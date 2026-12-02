@@ -505,6 +505,21 @@ class TestRepoContracts(unittest.TestCase):
         self.assertEqual(example_cfg.get("agentContext", {}).get("instructionSyncMode"), "skill-only")
         self.assertIs(example_cfg.get("agentContext", {}).get("includePostureHints"), True)
 
+    def test_network_vpn_diagnostics_doc_exists_and_is_linked(self):
+        doc_path = os.path.join(REPO_ROOT, "docs", "network-vpn-diagnostics.md")
+        self.assertTrue(os.path.isfile(doc_path), "docs/network-vpn-diagnostics.md must exist")
+        with open(doc_path, encoding="utf-8") as f:
+            doc_text = f.read()
+        self.assertGreater(len(doc_text.strip()), 200, "docs/network-vpn-diagnostics.md must be non-empty")
+
+        with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as f:
+            readme_md = f.read()
+        self.assertIn("docs/network-vpn-diagnostics.md", readme_md, "README.md must link to docs/network-vpn-diagnostics.md")
+
+        with open(os.path.join(REPO_ROOT, "docs", "security-architecture.md"), encoding="utf-8") as f:
+            sec_md = f.read()
+        self.assertIn("network-vpn-diagnostics.md", sec_md, "docs/security-architecture.md must link to network-vpn-diagnostics.md")
+
 
 if __name__ == "__main__":
     unittest.main()
