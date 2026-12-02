@@ -1953,6 +1953,12 @@ function Build-SeedSecretsPayload {
                     if ($authType -eq 'mtls') {
                         throw "jira: proxyInject cannot be used with authType 'mtls'."
                     }
+                    if ($server -notmatch '^https://') {
+                        throw "jira: proxyInject requires an 'https://' jira.server URL (credential-proxy refuses plain 'http://' upstreams)."
+                    }
+                    if ($installation -eq 'local') {
+                        Write-Warning "jira: proxyInject with installation='local' routes through credential-proxy, which requires an 'https://' server URL and blocks private/LAN/host IPs whenever network.blockHostAndLan is true."
+                    }
                     $agentJiraToken = Get-ProxyPlaceholderToken -ServicePrefix 'jira'
                     $authHeader = if ($authType -eq 'basic') {
                         $pairBytes = [System.Text.Encoding]::UTF8.GetBytes("${login}:${apiToken}")
