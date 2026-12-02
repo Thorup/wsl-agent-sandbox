@@ -1561,12 +1561,36 @@ def render_skill_markdown(summary):
     body = render_context_markdown(summary)
     frontmatter = """---
 name: wsl-agent-sandbox
-description: Hardened WSL2 sandbox environment guide, active cloud/GitHub profiles (gcloud multi-project, AWS multi-profile, GitHub PAT profiles, Git/SSH, Kubernetes), profile switchers (use-gcloud, use-aws, use-github, box-context), shared mounts, network rules, and Docker policy proxy constraints. Activate whenever switching GCP projects, AWS profiles, GitHub profiles/accounts, debugging permission/network/Docker errors, or checking available credentials in this sandbox.
+description: Hardened WSL2 sandbox environment guide, active cloud/GitHub profiles (gcloud multi-project, AWS multi-profile, GitHub PAT profiles, Git/SSH, Kubernetes), profile switchers (use-gcloud, use-aws, use-github, box-context), shared mounts, network rules, Docker policy proxy constraints, and least-privilege security advisory. Activate whenever diagnosing sandbox restrictions or errors, advising on enabling/disabling settings in box.local.json or secrets.json, explaining security risks, auditing or locking down open permissions, switching GCP/AWS/GitHub profiles, or checking available credentials in this sandbox.
 ---
 
 """
+    advisory = """
+## 3. Advisory & Security Protocol
+
+Follow this protocol whenever you hit a sandbox restriction or the user asks to enable a capability:
+
+1. **Recognize blocks & diagnose first**: Do not retry blocked commands blindly or suggest bypassing isolation. Run `box-context --explain <topic>` (or `box-context --json`) to inspect the active policy and safest alternatives.
+2. **Host-side changes only**: Sandbox policies cannot be changed from inside WSL. Instruct the user to edit `box.local.json` (then run `.\\box.ps1 apply`) or `secrets.json` (then run `.\\box.ps1 seed-secrets`) on the **Windows host**.
+3. **Propose least-privilege first**: Always recommend the narrowest option (e.g., `network.allowedDomains` instead of `egressMode: "open"`, a specific `network.allowedHostPorts` entry instead of `blockHostAndLan: false`, `sharedFolders[].mode: "ro"` instead of `"rw"`).
+4. **Disclose inherent security risks**: Before the user opens any setting, explicitly state the security risks reported by `box-context --explain <topic>` (exfiltration, host/LAN exposure, container escape, or direct secret access).
+5. **Advise lockdown when done**: When finishing a task or spotting temporary relaxations, remind the user to run `box-context --posture` and close unused openings (or run `.\\box.ps1 clear-secrets` when seeded credentials are no longer needed).
+
+## 4. Quick Error-to-Topic Triage
+
+| Symptom / Error | Likely Boundary | Inspect With |
+|---|---|---|
+| Outbound HTTP/HTTPS `403` or DNS blocked | Egress allowlist (`network.egressMode`) | `box-context --explain network` |
+| Timeout/refused to Windows host port (e.g. Ollama) or LAN | Host/LAN firewall (`network.blockHostAndLan`) | `box-context --explain network` |
+| `docker-policy-proxy` `403` (bind mount, `--cap-add`, `--network host`, BuildKit, registry) | Docker policy proxy (`docker.*`) | `box-context --explain docker` |
+| `/shared/<name>` read-only (`EROFS`) or missing host folder | Shared mounts (`sharedFolders`) | `box-context --explain sharedFolders` |
+| `sudo` / `root` denied or `/mnt/c` unavailable | Non-root user & disabled interop (`agentUser`) | `box-context --explain agentUser` |
+| Missing toolchain or `apt` package | Installed packages (`packages`) | `box-context --explain packages` |
+| `credential-proxy` `403`/`502`, missing token, or expired TTL | Secret brokering / TTL (`secrets`) | `box-context --explain secrets` |
+| OOM kill (`137`), CPU throttling, or `pids`/`tasks` limit | cgroup resource limits (`resources`) | `box-context --explain resources` |
+"""
     workflows = """
-## 3. Multi-Cloud & Multi-Project Switching Workflows
+## 5. Multi-Cloud & Multi-Project Switching Workflows
 
 ### Switching GCP Projects & Service Accounts (`use-gcloud`)
 When multiple GCP projects with separate Service Accounts are seeded, each project has its own named `gcloud` configuration (`~/.config/gcloud/configurations/config_<name>`) and its own Service Account JSON key (`~/.config/wsl-agent-sandbox/keys/gcloud-<name>.json`).
@@ -1614,9 +1638,15 @@ box-context
 
 # Print machine-readable JSON inventory (zero secrets):
 box-context --json
+
+# Explain a policy topic, its security risks, and least-privilege options:
+box-context --explain <topic>
+
+# Audit relaxed settings against the hardened baseline:
+box-context --posture
 ```
 """
-    return frontmatter + body + workflows
+    return frontmatter + body + advisory + workflows
 
 
 def merge_marker_block(existing_text, block_body):
