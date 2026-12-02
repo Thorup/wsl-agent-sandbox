@@ -686,6 +686,41 @@ class TestVerifyIsolationScriptHarness(unittest.TestCase):
                 self.assertIn("[FAIL]", proc_bad.stdout)
                 self.assertIn(expected_msg, proc_bad.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink semantics required")
+    def test_docker_sock_symlink_check_detects_raw_integration(self):
+        with open(VERIFY_SCRIPT, encoding="utf-8") as f:
+            script_text = f.read()
+        self.assertIn("BOX_DOCKER_SOCK_PATH", script_text)
+        self.assertIn("Docker Desktop WSL Integration may be enabled!", script_text)
+
+        snippet = (
+            'set -u\n'
+            'FAIL=0\n'
+            'pass() { echo "[PASS] $*"; }\n'
+            'fail() { echo "[FAIL] $*"; FAIL=$((FAIL + 1)); }\n'
+            'DOCKER_SOCK_PATH="${BOX_DOCKER_SOCK_PATH:-/var/run/docker.sock}"\n'
+            'if [[ -e "${DOCKER_SOCK_PATH}" || -L "${DOCKER_SOCK_PATH}" ]]; then\n'
+            '  DOCKER_SOCK_REAL="$(readlink -m "${DOCKER_SOCK_PATH}" 2>/dev/null || printf \'%s\' "${DOCKER_SOCK_PATH}")"\n'
+            '  if [[ "${DOCKER_SOCK_REAL}" == "/run/docker-policy/docker.sock" ]]; then\n'
+            '    pass "ok"\n'
+            '  else\n'
+            '    fail "bad:${DOCKER_SOCK_REAL}"\n'
+            '  fi\n'
+            'fi\n'
+            'exit "${FAIL}"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_link = os.path.join(tmp, "ok.sock")
+            os.symlink("/run/docker-policy/docker.sock", ok_link)
+            proc_ok = subprocess.run(["bash", "-c", snippet], env={"PATH": os.environ.get("PATH", ""), "BOX_DOCKER_SOCK_PATH": ok_link}, text=True, capture_output=True)
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout)
+
+            bad_link = os.path.join(tmp, "bad.sock")
+            os.symlink("/mnt/wsl/docker-desktop/docker.sock", bad_link)
+            proc_bad = subprocess.run(["bash", "-c", snippet], env={"PATH": os.environ.get("PATH", ""), "BOX_DOCKER_SOCK_PATH": bad_link}, text=True, capture_output=True)
+            self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout)
+            self.assertIn("[FAIL] bad:/mnt/wsl/docker-desktop/docker.sock", proc_bad.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

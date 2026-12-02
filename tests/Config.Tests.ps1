@@ -1494,6 +1494,28 @@ Assert-True "Sync-DockerDesktopSocketBridge checks /proc/self/mountinfo and stat
 Assert-True "Sync-DockerDesktopSocketBridge unwinds stacked mounts with umount -l" ($syncBridgeText -match 'umount -l')
 Assert-True "Sync-DockerDesktopSocketBridge uses --internal wake network with bounded CLI" ($syncBridgeText -match 'network create --internal __wsl_agent_sandbox_wake' -and $syncBridgeText -match 'Invoke-BoundedDockerCli')
 
+# Test-DockerDesktopDistroIntegrated tests (#279)
+$tmpDdRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-dd-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpDdRoot -Force | Out-Null
+try {
+    $ddStore = Join-Path $tmpDdRoot 'settings-store.json'
+    Set-Content -LiteralPath $ddStore -Value '{"integratedWslDistros":["Ubuntu","WSL-Agent-Sandbox"]}' -Encoding UTF8
+    Assert-True "Test-DockerDesktopDistroIntegrated detects sandbox case-insensitively" (Test-DockerDesktopDistroIntegrated -DistroName 'wsl-agent-sandbox' -SettingsPaths @($ddStore))
+
+    $ddOtherOnly = Join-Path $tmpDdRoot 'other-only.json'
+    Set-Content -LiteralPath $ddOtherOnly -Value '{"integratedWslDistros":["Ubuntu","Debian"]}' -Encoding UTF8
+    Assert-True "Test-DockerDesktopDistroIntegrated ignores sibling distros" (-not (Test-DockerDesktopDistroIntegrated -DistroName 'wsl-agent-sandbox' -SettingsPaths @($ddOtherOnly)))
+
+    $ddBroken = Join-Path $tmpDdRoot 'broken.json'
+    Set-Content -LiteralPath $ddBroken -Value '{not valid json' -Encoding UTF8
+    $ddMissing = Join-Path $tmpDdRoot 'missing.json'
+    Assert-True "Test-DockerDesktopDistroIntegrated handles missing and malformed JSON safely" (-not (Test-DockerDesktopDistroIntegrated -DistroName 'wsl-agent-sandbox' -SettingsPaths @($ddMissing, $ddBroken)))
+} finally {
+    if (Test-Path -LiteralPath $tmpDdRoot) {
+        Remove-Item -LiteralPath $tmpDdRoot -Recurse -Force
+    }
+}
+
 Write-Host ""
 Write-Host "=== Config.Tests.ps1 Summary: PASS=$script:Passed FAIL=$script:Failed ==="
 if ($script:Failed -gt 0) {
