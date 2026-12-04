@@ -15,6 +15,7 @@ import http.server
 import ipaddress
 import json
 import os
+import selectors
 import socket
 import socketserver
 import ssl
@@ -26,8 +27,11 @@ EGRESS_ALLOWLIST_FILE = sys.argv[2] if len(sys.argv) > 2 else "/etc/wsl-agent-sa
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 3129
 UPSTREAM_TIMEOUT = 300.0
+TUNNEL_IDLE_TIMEOUT = 600.0
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 ALLOW_INSECURE_HTTP_FOR_TEST = False
+ALLOW_INSECURE_CONNECT_UPSTREAM_MAP = {}
+ALLOWED_MITM_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 
 class PayloadTooLargeError(ValueError):
@@ -56,10 +60,11 @@ HOP_BY_HOP_HEADERS = frozenset({
 
 
 def load_proxy_config(path=CONFIG_FILE):
-    """Load credential-proxy config including listenPort, allowedCallerUid, and routes."""
+    """Load credential-proxy config including listenPort, allowedCallerUid, tlsMitm, and routes."""
     default_cfg = {
         "listenPort": LISTEN_PORT,
         "allowedCallerUid": None,
+        "tlsMitm": None,
         "routes": {},
     }
     if not os.path.isfile(path):
@@ -82,10 +87,33 @@ def load_proxy_config(path=CONFIG_FILE):
     if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) and raw_uid >= 0:
         allowed_uid = raw_uid
 
+    tls_mitm = None
+    raw_mitm = data.get("tlsMitm")
+    if isinstance(raw_mitm, dict):
+        cert_file = raw_mitm.get("certFile")
+        key_file = raw_mitm.get("keyFile")
+        raw_hosts = raw_mitm.get("hosts")
+        if (
+            isinstance(cert_file, str) and cert_file
+            and isinstance(key_file, str) and key_file
+            and isinstance(raw_hosts, dict) and raw_hosts
+        ):
+            hosts = {}
+            for h, svc in raw_hosts.items():
+                if isinstance(h, str) and h.strip() and isinstance(svc, str) and svc.strip():
+                    hosts[h.strip().lower().rstrip(".")] = svc.strip()
+            if hosts:
+                tls_mitm = {
+                    "certFile": cert_file,
+                    "keyFile": key_file,
+                    "hosts": hosts,
+                }
+
     routes = data.get("routes", {})
     return {
         "listenPort": listen_port,
         "allowedCallerUid": allowed_uid,
+        "tlsMitm": tls_mitm,
         "routes": routes if isinstance(routes, dict) else {},
     }
 
@@ -346,7 +374,7 @@ def extract_client_tokens(headers, query_string=""):
         parts = auth.strip().split(None, 1)
         if len(parts) == 2:
             scheme, val = parts[0].lower(), parts[1].strip()
-            if scheme == "bearer" and val:
+            if scheme in ("bearer", "token") and val:
                 tokens.append(val)
             elif scheme == "basic" and val:
                 try:
@@ -436,6 +464,95 @@ def read_chunked_body(rfile, max_bytes=None):
         if crlf not in (b"\r\n", b"\n"):
             raise ValueError("missing chunk terminator")
     return b"".join(chunks)
+
+
+def parse_connect_authority(authority):
+    """Parse HTTP CONNECT authority ('host:port' or '[ipv6]:port') into (host, port)."""
+    raw = (authority or "").strip()
+    if not raw:
+        return None, None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return None, None
+        host = raw[1:end].strip().lower().rstrip(".")
+        rest = raw[end + 1:]
+        if not rest.startswith(":"):
+            return None, None
+        port_s = rest[1:]
+    else:
+        if raw.count(":") != 1:
+            return None, None
+        host_part, port_s = raw.rsplit(":", 1)
+        host = host_part.strip().lower().rstrip(".")
+    if not host or any(c.isspace() for c in host):
+        return None, None
+    try:
+        port = int(port_s)
+    except ValueError:
+        return None, None
+    if not (1 <= port <= 65535):
+        return None, None
+    return host, port
+
+
+def _tunnel_sockets(client_sock, upstream_sock, idle_timeout=TUNNEL_IDLE_TIMEOUT):
+    """Transparently relay TCP bytes between client_sock and upstream_sock until EOF or idle timeout."""
+    sel = selectors.DefaultSelector()
+    try:
+        client_sock.setblocking(False)
+        upstream_sock.setblocking(False)
+        sel.register(client_sock, selectors.EVENT_READ, upstream_sock)
+        sel.register(upstream_sock, selectors.EVENT_READ, client_sock)
+        while sel.get_map():
+            events = sel.select(timeout=idle_timeout)
+            if not events:
+                break
+            for key, _ in events:
+                src = key.fileobj
+                dst = key.data
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    try:
+                        sel.unregister(src)
+                    except (KeyError, ValueError):
+                        pass
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    if not sel.get_map():
+                        return
+                    continue
+                try:
+                    dst.setblocking(True)
+                    dst.settimeout(30.0)
+                    dst.sendall(data)
+                    dst.setblocking(False)
+                except OSError:
+                    return
+    finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+
+
+def _send_tls_http_error(wfile, status_code, reason, message):
+    body = f"{status_code} {reason}: {message}\n".encode("utf-8", errors="replace")
+    header = (
+        f"HTTP/1.1 {status_code} {reason}\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii", errors="replace")
+    wfile.write(header + body)
+    wfile.flush()
 
 
 class CredentialProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -620,6 +737,299 @@ class CredentialProxyHandler(http.server.BaseHTTPRequestHandler):
     do_DELETE = _handle
     do_HEAD = _handle
     do_OPTIONS = _handle
+
+    def _handle_mitm_tls_connect(self, host, port, svc_name, route, tls_mitm, validated_addrs):
+        ssl_srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ssl_srv_ctx.load_cert_chain(certfile=tls_mitm["certFile"], keyfile=tls_mitm["keyFile"])
+        except Exception as exc:
+            self.send_error(500, f"credential-proxy: failed to load MITM TLS cert: {exc}")
+            return
+        try:
+            ssl_srv_ctx.set_alpn_protocols(["http/1.1"])
+        except (AttributeError, NotImplementedError):
+            pass
+
+        self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.wfile.flush()
+        self.close_connection = True
+
+        tls_sock = None
+        rfile = None
+        wfile = None
+        try:
+            tls_sock = ssl_srv_ctx.wrap_socket(self.connection, server_side=True)
+            tls_sock.settimeout(UPSTREAM_TIMEOUT)
+            rfile = tls_sock.makefile("rb", buffering=0)
+            wfile = tls_sock.makefile("wb", buffering=0)
+
+            req_line = rfile.readline(65537)
+            if not req_line:
+                return
+            if len(req_line) > 65536:
+                _send_tls_http_error(wfile, 414, "URI Too Long", "credential-proxy: request line too long")
+                return
+            parts = req_line.decode("iso-8859-1", errors="replace").strip().split()
+            if len(parts) != 3:
+                _send_tls_http_error(wfile, 400, "Bad Request", "credential-proxy: malformed HTTP request line")
+                return
+            method, raw_target, version = parts[0].upper(), parts[1], parts[2]
+            if not version.startswith("HTTP/"):
+                _send_tls_http_error(wfile, 400, "Bad Request", "credential-proxy: malformed HTTP version")
+                return
+            if method not in ALLOWED_MITM_METHODS:
+                _send_tls_http_error(wfile, 405, "Method Not Allowed", f"credential-proxy: unsupported method {method}")
+                return
+
+            req_headers = http.client.parse_headers(rfile)
+
+            if raw_target.startswith(("http://", "https://")):
+                parsed_t = urlparse(raw_target)
+                req_path = parsed_t.path or "/"
+                req_query = parsed_t.query
+            else:
+                req_path, _, req_query = raw_target.partition("?")
+                if not req_path.startswith("/"):
+                    req_path = "/" + req_path
+
+            te = (req_headers.get("Transfer-Encoding") or "").lower()
+            cl_raw = req_headers.get("Content-Length")
+            body = None
+            if "chunked" in te:
+                try:
+                    body = read_chunked_body(rfile, MAX_REQUEST_BODY_BYTES)
+                except PayloadTooLargeError as exc:
+                    _send_tls_http_error(wfile, 413, "Payload Too Large", f"credential-proxy: {exc}")
+                    return
+                except ValueError as exc:
+                    _send_tls_http_error(wfile, 400, "Bad Request", f"credential-proxy: invalid chunked body: {exc}")
+                    return
+            elif cl_raw is not None:
+                try:
+                    length = int(cl_raw.strip())
+                    if length < 0:
+                        raise ValueError("negative Content-Length")
+                except ValueError:
+                    _send_tls_http_error(wfile, 400, "Bad Request", f"credential-proxy: invalid Content-Length {cl_raw!r}")
+                    return
+                if length > MAX_REQUEST_BODY_BYTES:
+                    _send_tls_http_error(
+                        wfile,
+                        413,
+                        "Payload Too Large",
+                        f"credential-proxy: request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
+                    )
+                    return
+                if length > 0:
+                    body = rfile.read(length)
+
+            ok, matched_profile = resolve_matched_token_profile(req_headers, route, query_string=req_query)
+            if not ok:
+                _send_tls_http_error(
+                    wfile,
+                    401,
+                    "Unauthorized",
+                    f"credential-proxy: missing or invalid placeholder token for '{svc_name}'",
+                )
+                return
+
+            if isinstance(matched_profile, dict):
+                if matched_profile.get("proxyGhCli") is False:
+                    _send_tls_http_error(
+                        wfile,
+                        401,
+                        "Unauthorized",
+                        f"credential-proxy: profile does not enable proxyGhCli for '{svc_name}'",
+                    )
+                    return
+                prof_upstream = urlparse(matched_profile.get("upstreamBaseUrl") or route.get("upstreamBaseUrl", ""))
+                prof_host = (prof_upstream.hostname or "").lower().rstrip(".")
+                if prof_host and prof_host != host:
+                    _send_tls_http_error(
+                        wfile,
+                        403,
+                        "Forbidden",
+                        f"credential-proxy: token profile host '{prof_host}' does not match target '{host}'",
+                    )
+                    return
+
+            effective_inject_headers = (matched_profile or {}).get("injectHeaders") or route.get("injectHeaders", {})
+            out_headers = {}
+            for k, v in req_headers.items():
+                lk = k.lower()
+                if lk in HOP_BY_HOP_HEADERS or lk in ("host", "content-length", "authorization", "x-api-key", "x-goog-api-key", "x-auth-token"):
+                    continue
+                out_headers[k] = v
+            out_headers["Host"] = host if port == 443 else f"{host}:{port}"
+            out_headers["Connection"] = "close"
+            for hk, hv in effective_inject_headers.items():
+                out_headers[hk] = hv
+
+            target_path = f"{req_path}?{req_query}" if req_query else req_path
+            test_override = (
+                ALLOW_INSECURE_CONNECT_UPSTREAM_MAP.get((host, port))
+                if ALLOW_INSECURE_HTTP_FOR_TEST
+                else None
+            )
+            if test_override is not None:
+                ov_scheme, ov_host, ov_port = test_override
+                if ov_scheme == "http":
+                    conn = http.client.HTTPConnection(ov_host, ov_port, timeout=UPSTREAM_TIMEOUT)
+                else:
+                    conn = http.client.HTTPSConnection(
+                        ov_host,
+                        ov_port,
+                        timeout=UPSTREAM_TIMEOUT,
+                        context=ssl.create_default_context(),
+                    )
+            else:
+                ssl_ctx = ssl.create_default_context()
+                if validated_addrs is not None:
+                    conn = _PinnedHTTPSConnection(
+                        host,
+                        port,
+                        validated_addrs,
+                        timeout=UPSTREAM_TIMEOUT,
+                        context=ssl_ctx,
+                    )
+                else:
+                    conn = http.client.HTTPSConnection(
+                        host,
+                        port,
+                        timeout=UPSTREAM_TIMEOUT,
+                        context=ssl_ctx,
+                    )
+
+            try:
+                conn.request(method, target_path, body=body, headers=out_headers)
+                resp = conn.getresponse()
+
+                status_line = f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("iso-8859-1", errors="replace")
+                wfile.write(status_line)
+                for k, v in resp.getheaders():
+                    lk = k.lower()
+                    if lk in HOP_BY_HOP_HEADERS or lk == "content-length":
+                        continue
+                    wfile.write(f"{k}: {v}\r\n".encode("iso-8859-1", errors="replace"))
+                content_len = resp.getheader("Content-Length")
+                if content_len is not None and method != "HEAD":
+                    wfile.write(f"Content-Length: {content_len}\r\n".encode("iso-8859-1", errors="replace"))
+                wfile.write(b"Connection: close\r\n\r\n")
+                wfile.flush()
+
+                if method != "HEAD" and resp.status not in (204, 304):
+                    while True:
+                        chunk = resp.read1(8192)
+                        if not chunk:
+                            break
+                        wfile.write(chunk)
+                        wfile.flush()
+            except Exception as exc:
+                try:
+                    _send_tls_http_error(wfile, 502, "Bad Gateway", f"credential-proxy upstream error: {exc}")
+                except OSError:
+                    pass
+            finally:
+                conn.close()
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            for stream in (rfile, wfile):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except Exception:
+                    pass
+
+    def do_CONNECT(self):
+        cfg = load_proxy_config()
+        allowed_uid = cfg.get("allowedCallerUid")
+        if allowed_uid is not None:
+            server_ip, server_port = self.server.server_address[:2]
+            if not verify_caller_uid(self.client_address, server_port, allowed_uid, server_ip=server_ip):
+                self.log_message("DENY CONNECT CALLER_UID client=%s allowed_uid=%s", self.client_address, allowed_uid)
+                self.send_error(403, "credential-proxy: caller UID forbidden")
+                return
+
+        tls_mitm = cfg.get("tlsMitm")
+        if not tls_mitm or not tls_mitm.get("hosts"):
+            self.send_error(403, "credential-proxy: CONNECT not enabled")
+            return
+
+        host, port = parse_connect_authority(self.path)
+        if not host or port is None:
+            self.send_error(400, "credential-proxy: invalid CONNECT target")
+            return
+        if port != 443 and not ALLOW_INSECURE_HTTP_FOR_TEST:
+            self.send_error(403, f"credential-proxy: CONNECT port {port} forbidden")
+            return
+
+        egress_cfg = load_egress_config()
+        if egress_cfg.get("egressMode") == "allowlist":
+            if not is_domain_allowed(host, egress_cfg.get("patterns", [])):
+                self.log_message("DENY CONNECT DOMAIN host=%s", host)
+                self.send_error(403, f"credential-proxy: CONNECT domain '{host}' is not allowlisted")
+                return
+
+        mitm_hosts = tls_mitm["hosts"]
+        svc_name = mitm_hosts.get(host)
+        if svc_name is not None:
+            routes = load_routes()
+            route = routes.get(svc_name)
+            if not route:
+                self.send_error(403, f"credential-proxy: unconfigured MITM service '{svc_name}'")
+                return
+
+            validated_addrs = None
+            if not ALLOW_INSECURE_HTTP_FOR_TEST:
+                try:
+                    validated_addrs = resolve_and_validate_addresses(host, port, egress_cfg)
+                except PermissionError as exc:
+                    self.send_error(403, f"credential-proxy: upstream address blocked: {exc}")
+                    return
+
+            self._handle_mitm_tls_connect(host, port, svc_name, route, tls_mitm, validated_addrs)
+            return
+
+        # Transparent TCP passthrough for non-MITM hosts (e.g. github.com, objects.githubusercontent.com)
+        # with egress allowlist and SSRF IP validation; never terminates TLS or injects credentials.
+        test_override = (
+            ALLOW_INSECURE_CONNECT_UPSTREAM_MAP.get((host, port))
+            if ALLOW_INSECURE_HTTP_FOR_TEST
+            else None
+        )
+        upstream_sock = None
+        try:
+            if test_override is not None:
+                _, ov_host, ov_port = test_override
+                upstream_sock = socket.create_connection((ov_host, ov_port), timeout=UPSTREAM_TIMEOUT)
+            else:
+                try:
+                    validated_addrs = resolve_and_validate_addresses(host, port, egress_cfg)
+                except PermissionError as exc:
+                    self.send_error(403, f"credential-proxy: CONNECT target blocked: {exc}")
+                    return
+                upstream_sock = _connect_validated_socket(validated_addrs, timeout=UPSTREAM_TIMEOUT)
+        except OSError as exc:
+            self.send_error(502, f"credential-proxy: CONNECT upstream failed: {exc}")
+            return
+
+        self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.wfile.flush()
+        self.close_connection = True
+        try:
+            _tunnel_sockets(self.connection, upstream_sock)
+        finally:
+            try:
+                upstream_sock.close()
+            except OSError:
+                pass
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

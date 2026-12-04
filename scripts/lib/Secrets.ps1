@@ -1002,6 +1002,7 @@ function Build-SeedSecretsPayload {
                 $topUser = [string](Get-ObjectProperty -Object $entry -Name 'user' -Default '')
                 $topOwner = [string](Get-ObjectProperty -Object $entry -Name 'owner' -Default '')
                 $topProxyInject = [bool](Get-ObjectProperty -Object $entry -Name 'proxyInject' -Default $false)
+                $topProxyGhCli = [bool](Get-ObjectProperty -Object $entry -Name 'proxyGhCli' -Default $false)
                 $hasTopSetupGit = Test-ObjectHasProperty -Object $entry -Name 'setupGit'
                 $topSetupGit = if ($hasTopSetupGit) {
                     [bool](Get-ObjectProperty -Object $entry -Name 'setupGit' -Default $true)
@@ -1021,6 +1022,8 @@ function Build-SeedSecretsPayload {
                 $profilesOut = New-Object System.Collections.Generic.List[object]
                 $tokenProfilesMap = [ordered]@{}
                 $expectedPlaceholderTokens = New-Object System.Collections.Generic.List[string]
+                $ghCliMitmHosts = New-Object System.Collections.Generic.List[string]
+                $seenGhCliMitmHosts = @{}
 
                 if ($hasProfiles) {
                     if ($hasTopToken) {
@@ -1056,6 +1059,7 @@ function Build-SeedSecretsPayload {
                             $pOwner = if ($pUser -and $pName -eq 'personal') { $pUser } else { $pName }
                         }
                         $pProxyInject = [bool](Get-ObjectProperty -Object $pObj -Name 'proxyInject' -Default $topProxyInject)
+                        $pProxyGhCli = [bool](Get-ObjectProperty -Object $pObj -Name 'proxyGhCli' -Default $topProxyGhCli)
                         $hasPSetupGit = Test-ObjectHasProperty -Object $pObj -Name 'setupGit'
                         $pSetupGit = if ($hasPSetupGit) {
                             [bool](Get-ObjectProperty -Object $pObj -Name 'setupGit' -Default $true)
@@ -1067,6 +1071,12 @@ function Build-SeedSecretsPayload {
                         $pExportEnv = [bool](Get-ObjectProperty -Object $pObj -Name 'exportEnv' -Default $topExportEnv)
                         $pLoginOnline = [bool](Get-ObjectProperty -Object $pObj -Name 'loginOnline' -Default $topLoginOnline)
 
+                        if ($pProxyGhCli -and -not $pProxyInject) {
+                            throw "${ctx}: 'proxyGhCli: true' requires 'proxyInject: true'."
+                        }
+                        if ($pProxyGhCli -and -not $pExportEnv) {
+                            throw "${ctx}: 'proxyGhCli: true' requires 'exportEnv: true' so gh receives the brokered placeholder token."
+                        }
                         if ($pProxyInject -and $pLoginOnline) {
                             throw "github: 'loginOnline' cannot be true when 'proxyInject' is enabled (placeholder tokens cannot authenticate directly against GitHub without credential-proxy)."
                         }
@@ -1079,6 +1089,7 @@ function Build-SeedSecretsPayload {
                         $pProxyBaseUrl = ''
                         if ($pProxyInject) {
                             $pUpstreamUrl = if ($pHost -eq 'github.com') { 'https://api.github.com' } else { "https://$pHost/api/v3" }
+                            $pApiHost = if ($pHost -eq 'github.com') { 'api.github.com' } else { $pHost.ToLowerInvariant() }
                             $pAgentToken = Get-ProxyPlaceholderToken -ServicePrefix 'github'
                             $pProxyBaseUrl = "$credProxyBase/github"
                             $expectedPlaceholderTokens.Add($pAgentToken)
@@ -1086,6 +1097,11 @@ function Build-SeedSecretsPayload {
                                 profile         = $pName
                                 upstreamBaseUrl = $pUpstreamUrl
                                 injectHeaders   = [ordered]@{ Authorization = "Bearer $pRealToken" }
+                                proxyGhCli      = $pProxyGhCli
+                            }
+                            if ($pProxyGhCli -and -not $seenGhCliMitmHosts.ContainsKey($pApiHost)) {
+                                $seenGhCliMitmHosts[$pApiHost] = $true
+                                $ghCliMitmHosts.Add($pApiHost)
                             }
                         }
                         $profilesOut.Add([ordered]@{
@@ -1099,10 +1115,17 @@ function Build-SeedSecretsPayload {
                             exportEnv    = $pExportEnv
                             loginOnline  = $pLoginOnline
                             proxyInject  = $pProxyInject
+                            proxyGhCli   = $pProxyGhCli
                             proxyBaseUrl = $pProxyBaseUrl
                         })
                     }
                 } else {
+                    if ($topProxyGhCli -and -not $topProxyInject) {
+                        throw "github: 'proxyGhCli: true' requires 'proxyInject: true'."
+                    }
+                    if ($topProxyGhCli -and -not $topExportEnv) {
+                        throw "github: 'proxyGhCli: true' requires 'exportEnv: true' so gh receives the brokered placeholder token."
+                    }
                     if ($topProxyInject -and $topLoginOnline) {
                         throw "github: 'loginOnline' cannot be true when 'proxyInject' is enabled (placeholder tokens cannot authenticate directly against GitHub without credential-proxy)."
                     }
@@ -1114,6 +1137,7 @@ function Build-SeedSecretsPayload {
                     $proxyBaseUrl = ''
                     if ($topProxyInject) {
                         $upstreamUrl = if ($topHostname -eq 'github.com') { 'https://api.github.com' } else { "https://$topHostname/api/v3" }
+                        $apiHost = if ($topHostname -eq 'github.com') { 'api.github.com' } else { $topHostname.ToLowerInvariant() }
                         $agentToken = Get-ProxyPlaceholderToken -ServicePrefix 'github'
                         $proxyBaseUrl = "$credProxyBase/github"
                         $expectedPlaceholderTokens.Add($agentToken)
@@ -1121,6 +1145,11 @@ function Build-SeedSecretsPayload {
                             profile         = 'default'
                             upstreamBaseUrl = $upstreamUrl
                             injectHeaders   = [ordered]@{ Authorization = "Bearer $realToken" }
+                            proxyGhCli      = $topProxyGhCli
+                        }
+                        if ($topProxyGhCli -and -not $seenGhCliMitmHosts.ContainsKey($apiHost)) {
+                            $seenGhCliMitmHosts[$apiHost] = $true
+                            $ghCliMitmHosts.Add($apiHost)
                         }
                     }
                     $singleOwner = if (-not [string]::IsNullOrWhiteSpace($topOwner)) { $topOwner } elseif (-not [string]::IsNullOrWhiteSpace($topUser)) { $topUser } else { 'default' }
@@ -1135,6 +1164,7 @@ function Build-SeedSecretsPayload {
                         exportEnv    = $topExportEnv
                         loginOnline  = $topLoginOnline
                         proxyInject  = $topProxyInject
+                        proxyGhCli   = $topProxyGhCli
                         proxyBaseUrl = $proxyBaseUrl
                     })
                 }
@@ -1159,6 +1189,9 @@ function Build-SeedSecretsPayload {
                         injectHeaders   = $primaryRouteInfo.injectHeaders
                         tokenProfiles   = $tokenProfilesMap
                     }
+                    if ($ghCliMitmHosts.Count -gt 0) {
+                        $routeObj['connectMitmHosts'] = @($ghCliMitmHosts.ToArray())
+                    }
                     $proxyRoutes['github'] = $routeObj
                 }
 
@@ -1171,6 +1204,7 @@ function Build-SeedSecretsPayload {
                     setupGit       = $activeProf.setupGit
                     exportEnv      = $activeProf.exportEnv
                     loginOnline    = $activeProf.loginOnline
+                    proxyGhCli     = $activeProf.proxyGhCli
                     proxyBaseUrl   = $activeProf.proxyBaseUrl
                     defaultProfile = $activeProf.name
                     profiles       = @($profilesOut.ToArray())

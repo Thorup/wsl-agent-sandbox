@@ -629,6 +629,7 @@ def seed_github(cfg, prev_meta):
                 "exportEnv": bool(cfg.get("exportEnv", True)),
                 "loginOnline": bool(cfg.get("loginOnline", False)),
                 "proxyInject": bool(cfg.get("proxyBaseUrl")),
+                "proxyGhCli": bool(cfg.get("proxyGhCli", False)),
                 "proxyBaseUrl": cfg.get("proxyBaseUrl", ""),
             }
         ]
@@ -652,6 +653,7 @@ def seed_github(cfg, prev_meta):
         p_export_env = bool(p.get("exportEnv", True))
         p_login_online = bool(p.get("loginOnline", False))
         p_proxy_url = p.get("proxyBaseUrl", "")
+        p_proxy_gh_cli = bool(p.get("proxyGhCli", False)) and bool(p_proxy_url)
         new_hosts.add(p_host)
         new_prof_names.append(p_name)
         profile_details.append({
@@ -661,6 +663,7 @@ def seed_github(cfg, prev_meta):
             "user": p_user,
             "gitProtocol": p_proto,
             "proxyInject": bool(p_proxy_url),
+            "proxyGhCli": p_proxy_gh_cli,
         })
         profiles_store.append({
             "name": p_name,
@@ -671,6 +674,7 @@ def seed_github(cfg, prev_meta):
             "gitProtocol": p_proto,
             "exportEnv": p_export_env,
             "proxyBaseUrl": p_proxy_url,
+            "proxyGhCli": p_proxy_gh_cli,
         })
         if p_name == default_prof_name:
             active_prof = p
@@ -691,6 +695,7 @@ def seed_github(cfg, prev_meta):
     export_env = bool(active_prof.get("exportEnv", True))
     login_online = bool(active_prof.get("loginOnline", False))
     proxy_url = active_prof.get("proxyBaseUrl", "")
+    active_proxy_gh_cli = bool(active_prof.get("proxyGhCli", False)) and bool(proxy_url)
 
     hosts_file = os.path.join(AGENT_HOME, ".config", "gh", "hosts.yml")
 
@@ -740,6 +745,13 @@ def seed_github(cfg, prev_meta):
         env_vars["GITHUB_API_URL"] = proxy_url
         if export_env:
             env_vars["GITHUB_TOKEN"] = token
+        if active_proxy_gh_cli:
+            proxy_origin = proxy_url.rsplit("/github", 1)[0] if proxy_url.endswith("/github") else f"http://127.0.0.1:{CRED_PROXY_PORT}"
+            env_vars["WSL_BOX_GH_PROXY_URL"] = proxy_origin
+            if hostname != "github.com":
+                env_vars["GH_HOST"] = hostname
+                if export_env:
+                    env_vars["GH_ENTERPRISE_TOKEN"] = token
     elif export_env:
         env_key = "GH_TOKEN" if hostname == "github.com" else "GH_ENTERPRISE_TOKEN"
         env_vars[env_key] = token
@@ -756,6 +768,7 @@ def seed_github(cfg, prev_meta):
         "profiles": new_prof_names,
         "defaultProfile": active_prof.get("name", "default"),
         "profileDetails": profile_details,
+        "proxyGhCli": any(p.get("proxyGhCli") for p in profile_details),
         "envVars": written_keys,
         "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -852,6 +865,7 @@ def clear_github(prev_meta):
             remove_file_quiet(hosts_file)
     unset_gh_git_credential_helpers(hosts_to_remove)
     remove_file_quiet(os.path.join(STATE_DIR, "github-profiles.json"))
+    sync_gh_proxy_wrapper(False)
     write_service_env("github", {})
     clear_overrides_section("github")
 
@@ -2164,6 +2178,172 @@ CLEARERS = {
 }
 
 PROXY_CFG_FILE = "/etc/wsl-agent-sandbox/credential-proxy.json"
+PROXY_TLS_DIR = "/etc/wsl-agent-sandbox/tls"
+GH_PROXY_WRAPPER_PATH = "/usr/local/bin/gh"
+SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
+GH_PROXY_WRAPPER_MARKER = "# wsl-agent-sandbox managed gh-proxy wrapper"
+MITM_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def _atomic_write_root_file(path, content, mode=0o600):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        remove_file_quiet(tmp_path)
+        raise
+
+
+def sync_gh_proxy_wrapper(enabled):
+    """Install or remove the managed /usr/local/bin/gh wrapper without touching system CA trust."""
+    ca_bundle = os.path.join(PROXY_TLS_DIR, "gh-proxy-ca-bundle.crt")
+    if enabled:
+        if os.path.lexists(GH_PROXY_WRAPPER_PATH):
+            if os.path.islink(GH_PROXY_WRAPPER_PATH) or not os.path.isfile(GH_PROXY_WRAPPER_PATH):
+                raise RuntimeError(
+                    f"Refusing to overwrite non-managed path at {GH_PROXY_WRAPPER_PATH}"
+                )
+            with open(GH_PROXY_WRAPPER_PATH, "r", encoding="utf-8", errors="replace") as f:
+                existing = f.read()
+            if GH_PROXY_WRAPPER_MARKER not in existing:
+                raise RuntimeError(
+                    f"Refusing to overwrite non-managed file at {GH_PROXY_WRAPPER_PATH}"
+                )
+        wrapper_script = (
+            "#!/bin/sh\n"
+            f"{GH_PROXY_WRAPPER_MARKER}\n"
+            'REAL_GH="/usr/bin/gh"\n'
+            'if [ ! -x "$REAL_GH" ]; then\n'
+            '  echo "wsl-agent-sandbox gh wrapper: real gh binary not found at $REAL_GH" >&2\n'
+            "  exit 127\n"
+            "fi\n"
+            f"CA_BUNDLE={shlex.quote(ca_bundle)}\n"
+            'if [ -n "${WSL_BOX_GH_PROXY_URL:-}" ] && [ -r "$CA_BUNDLE" ] && [ -z "${GH_TOKEN:-}" ] && { [ -n "${GITHUB_TOKEN:-}" ] || [ -n "${GH_ENTERPRISE_TOKEN:-}" ]; }; then\n'
+            '  export HTTPS_PROXY="$WSL_BOX_GH_PROXY_URL"\n'
+            '  export https_proxy="$WSL_BOX_GH_PROXY_URL"\n'
+            '  export SSL_CERT_FILE="$CA_BUNDLE"\n'
+            "fi\n"
+            'exec "$REAL_GH" "$@"\n'
+        )
+        _atomic_write_root_file(GH_PROXY_WRAPPER_PATH, wrapper_script, mode=0o755)
+    else:
+        if os.path.lexists(GH_PROXY_WRAPPER_PATH) and not os.path.islink(GH_PROXY_WRAPPER_PATH) and os.path.isfile(GH_PROXY_WRAPPER_PATH):
+            try:
+                with open(GH_PROXY_WRAPPER_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    existing = f.read()
+                if GH_PROXY_WRAPPER_MARKER in existing:
+                    remove_file_quiet(GH_PROXY_WRAPPER_PATH)
+            except OSError:
+                pass
+
+
+def ensure_proxy_tls_certs(mitm_hosts):
+    """Generate ephemeral sandbox CA + static leaf cert for mitm_hosts; discard CA private key immediately."""
+    cleaned = []
+    for h in sorted(set(mitm_hosts)):
+        h_s = str(h).strip().lower().rstrip(".")
+        if not h_s or not MITM_HOST_RE.match(h_s):
+            raise ValueError(f"Invalid MITM hostname: {h!r}")
+        cleaned.append(h_s)
+    if not cleaned:
+        raise ValueError("mitm_hosts must not be empty")
+
+    os.makedirs(PROXY_TLS_DIR, mode=0o755, exist_ok=True)
+    os.chmod(PROXY_TLS_DIR, 0o755)
+
+    with tempfile.TemporaryDirectory(prefix="wsl-box-tls-") as tmp_dir:
+        ca_key = os.path.join(tmp_dir, "ca.key")
+        ca_crt = os.path.join(tmp_dir, "ca.crt")
+        leaf_key = os.path.join(tmp_dir, "leaf.key")
+        leaf_csr = os.path.join(tmp_dir, "leaf.csr")
+        leaf_crt = os.path.join(tmp_dir, "leaf.crt")
+        ext_cnf = os.path.join(tmp_dir, "ext.cnf")
+
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", ca_key, "-out", ca_crt,
+                "-days", "365",
+                "-subj", "/CN=wsl-agent-sandbox gh proxy CA",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", leaf_key, "-out", leaf_csr,
+                "-subj", f"/CN={cleaned[0]}",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        san_entries = ",".join(f"DNS:{h}" for h in cleaned)
+        with open(ext_cnf, "w", encoding="utf-8") as ef:
+            ef.write(
+                "basicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                f"subjectAltName={san_entries}\n"
+            )
+        subprocess.run(
+            [
+                "openssl", "x509", "-req",
+                "-in", leaf_csr,
+                "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+                "-out", leaf_crt,
+                "-days", "365",
+                "-extfile", ext_cnf,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        with open(ca_crt, "rb") as f:
+            ca_crt_bytes = f.read()
+        with open(leaf_crt, "rb") as f:
+            leaf_crt_bytes = f.read()
+        with open(leaf_key, "rb") as f:
+            leaf_key_bytes = f.read()
+
+    sys_ca_bytes = b""
+    if os.path.isfile(SYSTEM_CA_BUNDLE_PATH):
+        with open(SYSTEM_CA_BUNDLE_PATH, "rb") as f:
+            sys_ca_bytes = f.read()
+    bundle_bytes = (sys_ca_bytes.rstrip(b"\n") + b"\n" if sys_ca_bytes else b"") + ca_crt_bytes
+
+    dst_leaf_key = os.path.join(PROXY_TLS_DIR, "gh-proxy-leaf.key")
+    dst_leaf_crt = os.path.join(PROXY_TLS_DIR, "gh-proxy-leaf.crt")
+    dst_ca_crt = os.path.join(PROXY_TLS_DIR, "gh-proxy-ca.crt")
+    dst_ca_bundle = os.path.join(PROXY_TLS_DIR, "gh-proxy-ca-bundle.crt")
+
+    _atomic_write_root_file(dst_leaf_key, leaf_key_bytes, mode=0o600)
+    _atomic_write_root_file(dst_leaf_crt, leaf_crt_bytes, mode=0o644)
+    _atomic_write_root_file(dst_ca_crt, ca_crt_bytes, mode=0o644)
+    _atomic_write_root_file(dst_ca_bundle, bundle_bytes, mode=0o644)
+    return dst_leaf_crt, dst_leaf_key, dst_ca_bundle
+
+
+def cleanup_proxy_tls_certs():
+    for fname in ("gh-proxy-leaf.key", "gh-proxy-leaf.crt", "gh-proxy-ca.crt", "gh-proxy-ca-bundle.crt"):
+        remove_file_quiet(os.path.join(PROXY_TLS_DIR, fname))
+
 
 def load_credential_proxy_routes():
     if not os.path.isfile(PROXY_CFG_FILE):
@@ -2221,13 +2401,34 @@ def _kill_socket_inodes(inodes):
 def sync_credential_proxy(routes):
     has_systemd = os.path.isdir("/run/systemd/system")
     if routes:
+        mitm_host_map = {}
+        for svc_name, r_cfg in routes.items():
+            if not isinstance(r_cfg, dict):
+                continue
+            for h in (r_cfg.get("connectMitmHosts") or []):
+                if isinstance(h, str) and h.strip():
+                    mitm_host_map[h.strip().lower().rstrip(".")] = svc_name
+
+        proxy_cfg = {
+            "listenPort": CRED_PROXY_PORT,
+            "allowedCallerUid": AGENT_UID,
+            "routes": routes,
+        }
+        if mitm_host_map:
+            leaf_crt, leaf_key, _ = ensure_proxy_tls_certs(sorted(mitm_host_map.keys()))
+            proxy_cfg["tlsMitm"] = {
+                "certFile": leaf_crt,
+                "keyFile": leaf_key,
+                "hosts": mitm_host_map,
+            }
+            sync_gh_proxy_wrapper("github" in mitm_host_map.values())
+        else:
+            cleanup_proxy_tls_certs()
+            sync_gh_proxy_wrapper(False)
+
         tmp_path = f"{PROXY_CFG_FILE}.tmp.{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as pf:
-            json.dump({
-                "listenPort": CRED_PROXY_PORT,
-                "allowedCallerUid": AGENT_UID,
-                "routes": routes,
-            }, pf, indent=2)
+            json.dump(proxy_cfg, pf, indent=2)
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, PROXY_CFG_FILE)
         if has_systemd:
@@ -2260,6 +2461,8 @@ def sync_credential_proxy(routes):
                 )
     else:
         remove_file_quiet(PROXY_CFG_FILE)
+        cleanup_proxy_tls_certs()
+        sync_gh_proxy_wrapper(False)
         if has_systemd:
             subprocess.run(["systemctl", "daemon-reload"], check=False)
             subprocess.run(["systemctl", "stop", "credential-proxy.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
