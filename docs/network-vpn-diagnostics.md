@@ -45,7 +45,9 @@ $wslCfg = Join-Path $env:USERPROFILE '.wslconfig'
 if (Test-Path $wslCfg) { Get-Content $wslCfg } else { Write-Host "No global .wslconfig" }
 ```
 
-Also check Docker Desktop: **Settings → Resources → WSL Integration** and confirm `wsl-agent-sandbox` is **OFF**.
+Also check Docker Desktop:
+- **Settings → Resources → WSL Integration**: confirm `wsl-agent-sandbox` is **OFF**.
+- **Settings → Resources → Resource Saver**: **disable Resource Saver** (recommended) so idle pauses with zero running containers do not tear down the `dd-upstream.sock` bind mount.
 
 ### WSL Root Bash Checks
 
@@ -82,7 +84,7 @@ journalctl -k --grep='wsl-agent-sandbox-drop' -n 50 --no-pager
 | **Two WSL distros are fighting over DNS (`127.0.0.53:53`)** | `ss -tulpn` shows `systemd-resolved` on `127.0.0.53:53` while both distros are running | Yes, if DNS breaks when one distro starts/stops | Disable/stop `systemd-resolved` inside `wsl-agent-sandbox`, or run `wsl --shutdown`. |
 | **DNS inside sandbox broke after switching VPNs** | `/etc/resolv.conf` points to an old IP, or shows `10.255.255.254` while `.wslconfig` has `dnsTunneling=false`, or corporate short names fail | Yes, if `getent hosts <host>` fails while Windows works | Check `.wslconfig` (`dnsTunneling=true` in mirrored mode) and run `.\box.ps1 up` or `.\box.ps1 apply`. |
 | **Corporate VPN / Zscaler / Tailscale / WARP traffic is dropped in sandbox** | `journalctl -k` shows `[wsl-agent-sandbox-drop]` for `10.x`, `172.16-31.x`, `192.168.x`, or `100.64.x` | Yes, if drops match your VPN subnet | Expected default from `network.blockedCidrs`. Keep blocked if unneeded, or adjust `network.blockedCidrs` / `allowedHostPorts` in `box.local.json`. |
-| **Docker `502 Bad Gateway` or stacked socket mounts** | `findmnt` shows multiple `dd-upstream.sock` mounts, or `docker ps` fails after Docker Desktop restarted | Yes, if `dd-upstream.sock` is stale or duplicated | Run `.\box.ps1 up` to refresh the bridge, or `wsl --shutdown` + restart Docker Desktop. |
+| **Docker `502 Bad Gateway`, `dd-upstream.sock: connection refused`, or stacked socket mounts** | `findmnt` shows no or multiple `dd-upstream.sock` mounts, `ls -l /run/box-root/mnt-wsl/box-binds/dd-upstream.sock` shows a 0-byte regular file, or `docker ps` fails after Docker Desktop idled/restarted | Yes, if `dd-upstream.sock` is stale, unmounted by Resource Saver, or duplicated | Run `.\box.ps1 up` to refresh the bridge, and disable **Docker Desktop → Settings → Resources → Resource Saver** to prevent idle disconnects (or run `wsl --shutdown` + restart Docker Desktop if mounts are stuck). |
 | **Docker Desktop WSL Integration conflict** | `wsl-agent-sandbox` is **ON** in Docker Desktop WSL Integration, or `/var/run/docker.sock` doesn't point to `/run/docker-policy/docker.sock` | Yes, if toggled ON in Docker Desktop | Turn **OFF** WSL Integration for `wsl-agent-sandbox` (`docker-policy-proxy` connects automatically). |
 | **Port `3128` / `3129` clash with local VPN proxy** | `ss -tulpn` shows another process listening on `127.0.0.1:3128` (e.g., `cntlm`, `px`, Squid) | Yes, if `apply-policy.sh` reports port `3128` squatting | Use `-Profile <name>` or set a different `agentUser.uid` (`23000`–`27948`) in `box.local.json` to move proxy ports. |
 | **Global `.wslconfig` mismatch (`nat` vs `mirrored`)** | `%USERPROFILE%\.wslconfig` sets `networkingMode=nat` on a multi-VPN machine (e.g., copied from `examples/wslconfig.optional.ini`) | Yes, if VPN breaks across all WSL distros | Switch `.wslconfig` to `networkingMode=mirrored` (with `dnsTunneling=true`, `autoProxy=true`) and run `wsl --shutdown`. |

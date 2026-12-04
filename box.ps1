@@ -999,6 +999,9 @@ function Invoke-Doctor {
             Write-Host "  [FAIL] Docker Desktop WSL Integration is enabled for '$distro'! Disable it in Docker Desktop -> Settings -> Resources -> WSL Integration (docker-policy-proxy handles Docker securely without raw socket exposure)."
             $hasFail = $true
         }
+        if (Test-DockerDesktopResourceSaverEnabled) {
+            Write-Host "  [WARN] Docker Desktop Resource Saver is enabled (default). When idle with zero running containers, Resource Saver pauses the Linux engine and tears down dd-upstream.sock ('connection refused' in sandbox). Recommended: disable Docker Desktop -> Settings -> Resources -> Resource Saver."
+        }
         $pipes = @(Get-ChildItem '\\.\pipe\' -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'docker_engine' })
         if ($pipes.Count -gt 0) {
             Write-Host "  [PASS] Docker Desktop named pipe (docker_engine) is active"
@@ -1017,7 +1020,7 @@ function Invoke-Doctor {
             if ($ddSock -eq 'OK') {
                 Write-Host "  [PASS] Docker upstream socket bridge (dd-upstream.sock) present"
             } else {
-                Write-Host "  [WARN] Docker upstream socket bridge (dd-upstream.sock) missing (run '.\box.ps1 up' or '.\box.ps1 apply')"
+                Write-Host "  [WARN] Docker upstream socket bridge (dd-upstream.sock) missing (run '.\box.ps1 up' or '.\box.ps1 apply'; disable Docker Desktop Resource Saver to prevent idle disconnects)"
             }
             $sockTarget = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -e /var/run/docker.sock ] || [ -L /var/run/docker.sock ]; then readlink -m /var/run/docker.sock 2>/dev/null || echo UNKNOWN; else echo MISSING; fi' 2>$null | Out-String).Trim()
             if ($sockTarget -ne 'MISSING' -and $sockTarget -ne '/run/docker-policy/docker.sock') {

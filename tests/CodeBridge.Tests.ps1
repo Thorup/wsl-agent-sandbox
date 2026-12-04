@@ -77,6 +77,33 @@ Assert-True "Format-WslShCommandArguments normalizes CRLF and omits -u when User
     $shArgsDd -match '^-d docker-desktop --exec sh -c "src=/a; dst=/b\nmount --bind \\"\$src\\" \\"\$dst\\""$'
 )
 
+# 1b. Test-DockerDesktopResourceSaverEnabled
+Assert-True "Test-DockerDesktopResourceSaverEnabled function is defined" ($null -ne (Get-Command Test-DockerDesktopResourceSaverEnabled -ErrorAction SilentlyContinue))
+$rsTmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wsl-box-rs-test-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $rsTmpDir -Force | Out-Null
+try {
+    $rsDefaultFile = Join-Path $rsTmpDir 'default.json'
+    $rsOffFile = Join-Path $rsTmpDir 'off.json'
+    $rsOnFile = Join-Path $rsTmpDir 'on.json'
+    $rsZeroPauseFile = Join-Path $rsTmpDir 'zero-pause.json'
+    $rsLowerOffFile = Join-Path $rsTmpDir 'lower-off.json'
+    $rsMissingFile = Join-Path $rsTmpDir 'nonexistent.json'
+    [System.IO.File]::WriteAllText($rsDefaultFile, '{"AutoStart": false}', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($rsOffFile, '{"UseResourceSaver": false}', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($rsOnFile, '{"UseResourceSaver": true}', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($rsZeroPauseFile, '{"AutoPauseTimedActivitySeconds": 0}', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($rsLowerOffFile, '{"useResourceSaver": false}', (New-Object System.Text.UTF8Encoding($false)))
+
+    Assert-True "Test-DockerDesktopResourceSaverEnabled returns true when key is omitted (Docker Desktop default)" (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsDefaultFile))
+    Assert-True "Test-DockerDesktopResourceSaverEnabled returns false when UseResourceSaver=false" (-not (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsOffFile)))
+    Assert-True "Test-DockerDesktopResourceSaverEnabled returns true when UseResourceSaver=true" (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsOnFile))
+    Assert-True "Test-DockerDesktopResourceSaverEnabled returns false when AutoPauseTimedActivitySeconds=0" (-not (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsZeroPauseFile)))
+    Assert-True "Test-DockerDesktopResourceSaverEnabled handles lowercase useResourceSaver=false" (-not (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsLowerOffFile)))
+    Assert-True "Test-DockerDesktopResourceSaverEnabled returns false when settings file is absent" (-not (Test-DockerDesktopResourceSaverEnabled -SettingsPaths @($rsMissingFile)))
+} finally {
+    Remove-Item -LiteralPath $rsTmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # 2. Resolve-WslWorkRelPath
 Assert-True "Resolve-WslWorkRelPath applies DefaultPrefix for bare name" ((Resolve-WslWorkRelPath -RawPath 'my-repo' -DefaultPrefix 'work') -eq 'work/my-repo')
 Assert-True "Resolve-WslWorkRelPath strips ~/ and trailing slash" ((Resolve-WslWorkRelPath -RawPath '~/work/my-repo/') -eq 'work/my-repo')
