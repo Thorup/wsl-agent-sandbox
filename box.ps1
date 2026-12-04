@@ -460,8 +460,9 @@ function Invoke-Apply {
     $expectedProxyHash = Get-DockerPolicyProxySourceHash -AppRoot $AppRoot
     $needsProxyRebuild = [bool]$RebuildProxy
     if (-not $needsProxyRebuild) {
-        $probeOut = (& wsl.exe -d $distro -u root -- sh -c 'if [ -x /usr/local/libexec/docker-policy-proxy ] && [ -f /usr/local/libexec/docker-policy-proxy.sha256 ]; then tr -d " \t\r\n" </usr/local/libexec/docker-policy-proxy.sha256; else echo MISSING; fi' 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or $probeOut -ne $expectedProxyHash) {
+        $probeRes = Invoke-WslShCommand -DistroName $distro -User 'root' -Script 'if [ -x /usr/local/libexec/docker-policy-proxy ] && [ -f /usr/local/libexec/docker-policy-proxy.sha256 ]; then tr -d " \t\r\n" </usr/local/libexec/docker-policy-proxy.sha256; else echo MISSING; fi'
+        $probeOut = $probeRes.StdOut.Trim()
+        if ($probeRes.ExitCode -ne 0 -or $probeOut -ne $expectedProxyHash) {
             $needsProxyRebuild = $true
             Write-Host "[apply] docker-policy-proxy is missing or outdated (installed='$probeOut', expected='$expectedProxyHash'); auto-rebuilding..."
         }
@@ -699,7 +700,8 @@ function Invoke-Verify {
             $hostV4s = @(Get-WindowsHostIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and $_ -notmatch '^169\.254\.' })
             $winTestIp = $hostV4s | Select-Object -First 1
             if ([string]::IsNullOrWhiteSpace($winTestIp)) {
-                $winTestIp = (& wsl.exe -d $distro -u root -- sh -c 'ip -4 route show default | awk "{for(i=1;i<=NF;i++) if(\$i==\"via\") {print \$(i+1); exit}}"' | Out-String).Trim()
+                $gwScript = 'ip -4 route show default | awk ''{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}'''
+                $winTestIp = (Invoke-WslShCommand -DistroName $distro -User 'root' -Script $gwScript).StdOut.Trim()
             }
             Write-Host "[verify] Started ephemeral Windows host TCP listener on port $winTestPort (target $winTestIp) to test WSL->Windows blocking..."
         } catch {
@@ -956,7 +958,7 @@ function Invoke-Doctor {
             }
             $hasFail = $true
         }
-        $resolvCheck = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -L /etc/resolv.conf ]; then echo SYMLINK; elif [ ! -f /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ]; then echo EMPTY; elif ! grep -qE "^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+" /etc/resolv.conf; then echo NO_NS; else echo OK; fi' 2>$null | Out-String).Trim()
+        $resolvCheck = (Invoke-WslShCommand -DistroName $distro -User 'root' -WslExePath $wslCmd.Source -Script 'if [ -L /etc/resolv.conf ]; then echo SYMLINK; elif [ ! -f /etc/resolv.conf ] || [ ! -s /etc/resolv.conf ]; then echo EMPTY; elif ! grep -qE "^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+" /etc/resolv.conf; then echo NO_NS; else echo OK; fi').StdOut.Trim()
         if ($resolvCheck -eq 'OK') {
             Write-Host "  [PASS] /etc/resolv.conf is a static regular file with nameserver(s)"
         } else {
@@ -968,7 +970,7 @@ function Invoke-Doctor {
             Write-Host "  [WARN] systemd-resolved.service is active inside '$distro' and may contend with other WSL distros on 127.0.0.53:53 (run '.\box.ps1 apply' to mask it)"
         }
         $agentUid = [int]$Config.agentUser.uid
-        $dupRuleCheck = (& $wslCmd.Source -d $distro -u root -- sh -c 'if [ -d /sys/class/net/loopback0 ]; then r=$(ip -4 rule show 2>/dev/null); m=$(printf "%s\n" "$r" | grep -c "0x2604" || true); u=$(printf "%s\n" "$r" | grep -c "uidrange $1-$1" || true); if [ "$m" -gt 1 ] || [ "$u" -gt 1 ]; then echo DUP; else echo OK; fi; else echo OK; fi' _ $agentUid 2>$null | Out-String).Trim()
+        $dupRuleCheck = (Invoke-WslShCommand -DistroName $distro -User 'root' -WslExePath $wslCmd.Source -Script 'if [ -d /sys/class/net/loopback0 ]; then r=$(ip -4 rule show 2>/dev/null); m=$(printf "%s\n" "$r" | grep -c "0x2604" || true); u=$(printf "%s\n" "$r" | grep -c "uidrange $1-$1" || true); if [ "$m" -gt 1 ] || [ "$u" -gt 1 ]; then echo DUP; else echo OK; fi; else echo OK; fi' -ArgumentList @([string]$agentUid)).StdOut.Trim()
         if ($dupRuleCheck -eq 'DUP') {
             Write-Host "  [WARN] Duplicate mirrored-loopback ip rules detected in shared WSL2 VM (run '.\box.ps1 apply' or 'wsl --shutdown' to reset)"
         }
@@ -1001,7 +1003,7 @@ function Invoke-Doctor {
         if ($pipes.Count -gt 0) {
             Write-Host "  [PASS] Docker Desktop named pipe (docker_engine) is active"
             if (Test-WslDistroExists -DistroName 'docker-desktop') {
-                $ddMountCountStr = (& $wslCmd.Source -d docker-desktop -- sh -c 'grep -c " /mnt/host/wsl/box-binds/dd-upstream.sock " /proc/self/mountinfo 2>/dev/null || echo 0' 2>$null | Out-String).Trim()
+                $ddMountCountStr = (Invoke-WslShCommand -DistroName 'docker-desktop' -WslExePath $wslCmd.Source -Script 'grep -c " /mnt/host/wsl/box-binds/dd-upstream.sock " /proc/self/mountinfo 2>/dev/null || echo 0').StdOut.Trim()
                 $ddMountCount = 0
                 if ([int]::TryParse($ddMountCountStr, [ref]$ddMountCount) -and $ddMountCount -gt 1) {
                     Write-Host "  [WARN] Stacked bind mounts detected on dd-upstream.sock ($ddMountCount mounts); run '.\box.ps1 up' or 'wsl --shutdown' to clean up."
@@ -1022,7 +1024,8 @@ function Invoke-Doctor {
                 Write-Host "  [FAIL] /var/run/docker.sock resolves to '$sockTarget' instead of '/run/docker-policy/docker.sock' (check Docker Desktop WSL Integration)."
                 $hasFail = $true
             }
-            $dupPrefixBinds = (& $wslCmd.Source -d $distro -u root -- sh -c 'awk -v p="/run/box-root/mnt-wsl/box-binds/$1/prefixes/" "index(\$5, p) == 1 { cnt[\$5]++ } END { for (k in cnt) if (cnt[k] > 1) print k \" (\" cnt[k] \")\" }" /proc/self/mountinfo 2>/dev/null || true' _ $distro 2>$null | Out-String).Trim()
+            $dupPrefixScript = 'awk -v p="/run/box-root/mnt-wsl/box-binds/$1/prefixes/" ''index($5, p) == 1 { cnt[$5]++ } END { for (k in cnt) if (cnt[k] > 1) print k " (" cnt[k] ")" }'' /proc/self/mountinfo 2>/dev/null || true'
+            $dupPrefixBinds = (Invoke-WslShCommand -DistroName $distro -User 'root' -WslExePath $wslCmd.Source -Script $dupPrefixScript -ArgumentList @($distro)).StdOut.Trim()
             if (-not [string]::IsNullOrWhiteSpace($dupPrefixBinds)) {
                 Write-Host "  [WARN] Stacked bind mounts detected under /run/box-root/mnt-wsl/box-binds/$distro/prefixes/: $dupPrefixBinds (run '.\box.ps1 apply' or 'wsl --shutdown')."
             }
