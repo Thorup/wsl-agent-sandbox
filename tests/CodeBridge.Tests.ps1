@@ -66,6 +66,16 @@ Assert-True "Copy-FileToWsl function is defined" ($null -ne (Get-Command Copy-Fi
 Assert-True "Copy-TextToWsl function is defined" ($null -ne (Get-Command Copy-TextToWsl -ErrorAction SilentlyContinue))
 Assert-True "ConvertTo-WindowsCliArg quotes shell dollars and backslashes safely" ((ConvertTo-WindowsCliArg -Value 'mkdir -p "$1"') -eq '"mkdir -p \"$1\""')
 Assert-True "ConvertTo-WindowsCliArg doubles trailing backslashes before closing quote" ((ConvertTo-WindowsCliArg -Value 'C:\path with space\') -eq '"C:\path with space\\"')
+Assert-True "Invoke-WslShCommand function is defined" ($null -ne (Get-Command Invoke-WslShCommand -ErrorAction SilentlyContinue))
+$shArgsRoot = Format-WslShCommandArguments -DistroName 'wsl-agent-sandbox' -User 'root' -Script 'tr -d " \t\r\n" </tmp/f' -ArgumentList @('26040')
+Assert-True "Format-WslShCommandArguments escapes inner double quotes with -User and ArgumentList" (
+    $shArgsRoot -eq '-d wsl-agent-sandbox -u root --exec sh -c "tr -d \" \t\r\n\" </tmp/f" _ 26040'
+)
+$shArgsDd = Format-WslShCommandArguments -DistroName 'docker-desktop' -Script "src=/a; dst=/b`r`nmount --bind `"`$src`" `"`$dst`""
+Assert-True "Format-WslShCommandArguments normalizes CRLF and omits -u when User is empty" (
+    $shArgsDd -notmatch "`r" -and
+    $shArgsDd -match '^-d docker-desktop --exec sh -c "src=/a; dst=/b\nmount --bind \\"\$src\\" \\"\$dst\\""$'
+)
 
 # 2. Resolve-WslWorkRelPath
 Assert-True "Resolve-WslWorkRelPath applies DefaultPrefix for bare name" ((Resolve-WslWorkRelPath -RawPath 'my-repo' -DefaultPrefix 'work') -eq 'work/my-repo')

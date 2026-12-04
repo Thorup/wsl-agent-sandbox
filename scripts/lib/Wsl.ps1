@@ -119,6 +119,72 @@ function ConvertTo-WindowsCliArg {
     return '"' + $escaped + '"'
 }
 
+function Format-WslShCommandArguments {
+    param(
+        [Parameter(Mandatory)][string]$DistroName,
+        [Parameter(Mandatory)][string]$Script,
+        [string]$User = '',
+        [string[]]$ArgumentList = @()
+    )
+    $lfScript = ($Script -replace "`r`n", "`n") -replace "`r", "`n"
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add('-d')
+    $parts.Add((ConvertTo-WindowsCliArg -Value $DistroName))
+    if (-not [string]::IsNullOrWhiteSpace($User)) {
+        $parts.Add('-u')
+        $parts.Add((ConvertTo-WindowsCliArg -Value $User))
+    }
+    $parts.Add('--exec')
+    $parts.Add('sh')
+    $parts.Add('-c')
+    $parts.Add((ConvertTo-WindowsCliArg -Value $lfScript))
+    if ($ArgumentList.Count -gt 0) {
+        $parts.Add('_')
+        foreach ($arg in $ArgumentList) {
+            $parts.Add((ConvertTo-WindowsCliArg -Value ([string]$arg)))
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Invoke-WslShCommand {
+    <#
+    .SYNOPSIS
+        Executes a POSIX sh -c script inside a WSL distro via ProcessStartInfo and
+        ConvertTo-WindowsCliArg so embedded double quotes and backslashes are never
+        stripped by PowerShell 5.1 or PowerShell 7 Windows-mode native argument passing.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$DistroName,
+        [Parameter(Mandatory)][string]$Script,
+        [string]$User = '',
+        [string[]]$ArgumentList = @(),
+        [string]$WslExePath = 'wsl.exe'
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $WslExePath
+    $psi.Arguments = Format-WslShCommandArguments -DistroName $DistroName -Script $Script -User $User -ArgumentList $ArgumentList
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function Copy-BytesToWsl {
     param(
         [Parameter(Mandatory)][string]$DistroName,
@@ -293,8 +359,11 @@ function Sync-DockerDesktopSocketBridge {
     # Skip remount when dd-upstream.sock is already a single mount pointing at the live socket inode;
     # otherwise unwind any stacked/stale mounts with bounded umount -l before re-binding.
     $bindCmd = 'src=/tmp/docker-desktop-root/run/docker.sock; dst=/mnt/host/wsl/box-binds/dd-upstream.sock; mkdir -p /mnt/host/wsl/box-binds && chmod 0700 /mnt/host/wsl/box-binds; cnt=$(grep -c " $dst " /proc/self/mountinfo 2>/dev/null || true); src_id=$(stat -c "%d:%i" "$src" 2>/dev/null || true); dst_id=$(stat -c "%d:%i" "$dst" 2>/dev/null || true); if [ "$cnt" = "1" ] && [ -S "$dst" ] && [ -n "$src_id" ] && [ "$src_id" = "$dst_id" ]; then exit 0; fi; i=0; while grep -q " $dst " /proc/self/mountinfo 2>/dev/null && [ "$i" -lt 16 ]; do umount -l "$dst" 2>/dev/null || umount "$dst" 2>/dev/null || break; i=$((i + 1)); done; rm -f "$dst" 2>/dev/null || true; [ -e "$dst" ] || touch "$dst"; chmod 0600 "$dst" && mount --bind "$src" "$dst"'
-    & wsl.exe -d docker-desktop -- sh -c $bindCmd
-    return ($LASTEXITCODE -eq 0)
+    $bindRes = Invoke-WslShCommand -DistroName 'docker-desktop' -Script $bindCmd
+    if ($bindRes.ExitCode -ne 0 -and -not [string]::IsNullOrWhiteSpace($bindRes.StdErr)) {
+        Write-Warning "[docker-bridge] $($bindRes.StdErr.Trim())"
+    }
+    return ($bindRes.ExitCode -eq 0)
 }
 
 function Test-DockerDesktopDistroIntegrated {

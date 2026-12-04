@@ -576,6 +576,29 @@ class TestRepoContracts(unittest.TestCase):
             sec_md = f.read()
         self.assertIn("network-vpn-diagnostics.md", sec_md, "docs/security-architecture.md must link to network-vpn-diagnostics.md")
 
+    def test_no_direct_wsl_sh_c_calls_with_inner_double_quotes(self):
+        """Guard against PowerShell 5.1/7 stripping inner double quotes in `& wsl.exe ... sh -c` calls."""
+        ps_files = [os.path.join(REPO_ROOT, "box.ps1")] + sorted(
+            glob.glob(os.path.join(REPO_ROOT, "scripts", "lib", "*.ps1"))
+        )
+        violations = []
+        # Match direct PowerShell `& wsl.exe` or `& $wslCmd.Source` calling `-- sh -c '...'` where '...' contains '"'
+        direct_single_quoted = re.compile(
+            r'&\s+(?:wsl\.exe|\$wslCmd\.Source)\b[^\n]*--\s+(?:ba)?sh\s+-[a-z]*c\s+\'([^\'\n]*"[^\'\n]*)\''
+        )
+        for path in ps_files:
+            with open(path, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, start=1):
+                    if direct_single_quoted.search(line):
+                        rel = os.path.relpath(path, REPO_ROOT)
+                        violations.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Direct `& wsl.exe ... sh -c` with inner double quotes breaks under PowerShell; use Invoke-WslShCommand instead:\n"
+            + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
