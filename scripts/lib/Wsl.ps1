@@ -343,6 +343,7 @@ function Sync-DockerDesktopSocketBridge {
         $dockerExe = Get-Command docker.exe -ErrorAction SilentlyContinue
         if ($dockerExe) {
             Write-Host "[docker-bridge] Waking Docker Desktop Linux engine from Resource Saver mode..."
+            Write-Host "[docker-bridge] Tip: Disable Docker Desktop -> Settings -> Resources -> Resource Saver to prevent idle bridge disconnects."
             try {
                 [void](Invoke-BoundedDockerCli -DockerExePath $dockerExe.Source -Arguments 'network create --internal __wsl_agent_sandbox_wake' -TimeoutMs 15000)
             } finally {
@@ -400,6 +401,61 @@ function Test-DockerDesktopDistroIntegrated {
         }
     }
     return $false
+}
+
+function Test-DockerDesktopResourceSaverEnabled {
+    <#
+    .SYNOPSIS
+        Returns $true when Docker Desktop settings exist and Resource Saver has not been
+        explicitly disabled (Docker Desktop enables Resource Saver by default, which tears
+        down the dd-upstream.sock bind mount after idle periods with zero running containers).
+    #>
+    param(
+        [string[]]$SettingsPaths = @()
+    )
+    if ($SettingsPaths.Count -eq 0) {
+        if ([string]::IsNullOrWhiteSpace($env:APPDATA)) {
+            return $false
+        }
+        $SettingsPaths = @(
+            (Join-Path $env:APPDATA 'Docker\settings-store.json'),
+            (Join-Path $env:APPDATA 'Docker\settings.json')
+        )
+    }
+    $foundParsedSettings = $false
+    foreach ($p in $SettingsPaths) {
+        if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            continue
+        }
+        try {
+            $raw = Get-Content -LiteralPath $p -Raw -Encoding UTF8 -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $obj) { continue }
+            $foundParsedSettings = $true
+
+            foreach ($prop in $obj.PSObject.Properties) {
+                $name = [string]$prop.Name
+                $val = $prop.Value
+                if ($name.Equals('UseResourceSaver', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if ($val -is [bool]) {
+                        return $val
+                    }
+                } elseif (
+                    $name.Equals('AutoPauseTimedActivitySeconds', [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $name.Equals('AutoPauseTimeoutSeconds', [System.StringComparison]::OrdinalIgnoreCase)
+                ) {
+                    $secs = 0
+                    if ([int]::TryParse([string]$val, [ref]$secs) -and $secs -le 0) {
+                        return $false
+                    }
+                }
+            }
+        } catch {
+            Write-Verbose "Ignoring unreadable/malformed Docker Desktop settings '$p': $($_.Exception.Message)"
+        }
+    }
+    return $foundParsedSettings
 }
 
 function Get-GlobalWslConfigWarnings {
