@@ -369,6 +369,55 @@ class TestBoxSyncContext(unittest.TestCase):
         self.assertNotIn("github.com:", hosts_txt)
         self.assertIn("ghes.example.internal:", hosts_txt)
 
+        # 5. Switch to proxyGhCli=True (github.com + GHES) -> exports WSL_BOX_GH_PROXY_URL and unsets cleanly on switch back
+        with open(gh_profiles_path, "r", encoding="utf-8") as f:
+            gh_data = json.load(f)
+        gh_data["profiles"].extend([
+            {
+                "name": "proxied-cli",
+                "owner": "proxy-cli-owner",
+                "hostname": "github.com",
+                "token": "sandbox-proxy-github-cli-111",
+                "gitProtocol": "ssh",
+                "exportEnv": True,
+                "proxyBaseUrl": "http://127.0.0.1:3129/github",
+                "proxyGhCli": True,
+            },
+            {
+                "name": "proxied-ghe-cli",
+                "owner": "ghe-cli-owner",
+                "hostname": "ghes.example.internal",
+                "token": "sandbox-proxy-github-ghe-222",
+                "gitProtocol": "ssh",
+                "exportEnv": True,
+                "proxyBaseUrl": "http://127.0.0.1:3129/github",
+                "proxyGhCli": True,
+            },
+        ])
+        with open(gh_profiles_path, "w", encoding="utf-8") as f:
+            json.dump(gh_data, f)
+
+        subprocess.run([sys.executable, use_gh_bin, "proxied-cli"], env=env, check=True, capture_output=True)
+        with open(overrides_file, "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("export GITHUB_API_URL=http://127.0.0.1:3129/github", txt)
+        self.assertIn("export GITHUB_TOKEN=sandbox-proxy-github-cli-111", txt)
+        self.assertIn("export WSL_BOX_GH_PROXY_URL=http://127.0.0.1:3129", txt)
+        self.assertIn("unset GH_TOKEN GH_ENTERPRISE_TOKEN GH_HOST", txt)
+
+        subprocess.run([sys.executable, use_gh_bin, "proxied-ghe-cli"], env=env, check=True, capture_output=True)
+        with open(overrides_file, "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("export WSL_BOX_GH_PROXY_URL=http://127.0.0.1:3129", txt)
+        self.assertIn("export GH_HOST=ghes.example.internal", txt)
+        self.assertIn("export GH_ENTERPRISE_TOKEN=sandbox-proxy-github-ghe-222", txt)
+
+        # Switching back to REST-only proxied profile unsets WSL_BOX_GH_PROXY_URL and GH_HOST
+        subprocess.run([sys.executable, use_gh_bin, "proxied"], env=env, check=True, capture_output=True)
+        with open(overrides_file, "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("unset GH_TOKEN GH_ENTERPRISE_TOKEN WSL_BOX_GH_PROXY_URL GH_HOST", txt)
+
     def test_empty_allow_bind_prefixes_preserved_and_rendered_as_denied(self):
         policy_empty = {
             "distroName": "wsl-agent-sandbox",

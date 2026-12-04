@@ -67,6 +67,9 @@ class TestTtlSweepAndPersistentTimers(unittest.TestCase):
         ns["STATE_FILE"] = os.path.join(self.etc_dir, "seeded-services.json")
         ns["LEGACY_AGENT_STATE_FILE"] = os.path.join(self.state_dir, "seeded-services.json")
         ns["PROXY_CFG_FILE"] = os.path.join(self.etc_dir, "credential-proxy.json")
+        ns["PROXY_TLS_DIR"] = os.path.join(self.etc_dir, "tls")
+        ns["GH_PROXY_WRAPPER_PATH"] = os.path.join(self.root, "usr", "local", "bin", "gh")
+        ns["SYSTEM_CA_BUNDLE_PATH"] = os.path.join(self.root, "etc", "ssl", "certs", "ca-certificates.crt")
         ns["SYSTEMD_UNIT_DIR"] = self.systemd_dir
         ns["SSH_AGENT_DIR"] = self.run_ssh_dir
         ns["SSH_AGENT_UPSTREAM_SOCK"] = os.path.join(self.run_ssh_dir, "upstream.sock")
@@ -366,6 +369,8 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
 
         ns = self._load_ns()
         ns["PROXY_CFG_FILE"] = os.path.join(self.etc_dir, "credential-proxy.json")
+        ns["PROXY_TLS_DIR"] = os.path.join(self.etc_dir, "tls")
+        ns["GH_PROXY_WRAPPER_PATH"] = os.path.join(self.tmp_dir.name, "usr", "local", "bin", "gh")
         ns["SYSTEMD_UNIT_DIR"] = os.path.join(self.etc_dir, "systemd")
         ns["SSH_AGENT_DIR"] = os.path.join(self.tmp_dir.name, "run-ssh")
         ns["SSH_AGENT_UPSTREAM_SOCK"] = os.path.join(ns["SSH_AGENT_DIR"], "upstream.sock")
@@ -641,6 +646,89 @@ class TestBoxSeedSecretsNofollowSecurity(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking yes", extract_host_block("custom-port"))
         self.assertIn("StrictHostKeyChecking accept-new", extract_host_block("default-port"))
         self.assertIn("StrictHostKeyChecking no", extract_host_block("override"))
+
+    def test_seed_github_proxy_gh_cli_lifecycle_and_wrapper_safety(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl CLI not available")
+
+        ns = self._load_ns()
+        ns["PROXY_CFG_FILE"] = os.path.join(self.etc_dir, "credential-proxy.json")
+        ns["PROXY_TLS_DIR"] = os.path.join(self.etc_dir, "tls")
+        ns["GH_PROXY_WRAPPER_PATH"] = os.path.join(self.tmp_dir.name, "usr", "local", "bin", "gh")
+        ns["SYSTEM_CA_BUNDLE_PATH"] = os.path.join(self.tmp_dir.name, "etc", "ssl", "certs", "ca-certificates.crt")
+
+        os.makedirs(os.path.dirname(ns["SYSTEM_CA_BUNDLE_PATH"]), exist_ok=True)
+        with open(ns["SYSTEM_CA_BUNDLE_PATH"], "w", encoding="utf-8") as f:
+            f.write("# mock-system-ca\n")
+
+        orig_isdir = os.path.isdir
+        with mock.patch("os.path.isdir", side_effect=lambda p: False if p == "/run/systemd/system" else orig_isdir(p)), \
+             mock.patch("os.chown", create=True), \
+             mock.patch("os.fchown", create=True):
+            meta = ns["seed_github"](
+                {
+                    "token": "sandbox-proxy-github-placeholder123",
+                    "hostname": "github.com",
+                    "proxyBaseUrl": "http://127.0.0.1:3129/github",
+                    "proxyGhCli": True,
+                    "setupGit": False,
+                    "exportEnv": True,
+                },
+                None,
+            )
+            self.assertTrue(meta["proxyGhCli"])
+            self.assertIn("WSL_BOX_GH_PROXY_URL", meta["envVars"])
+
+            routes = {
+                "github": {
+                    "upstreamBaseUrl": "https://api.github.com",
+                    "expectedToken": "sandbox-proxy-github-placeholder123",
+                    "injectHeaders": {"Authorization": "Bearer real-pat"},
+                    "connectMitmHosts": ["api.github.com"],
+                }
+            }
+            ns["sync_credential_proxy"](routes)
+
+            # TLS cert/key/bundle created; NO ca.key left in PROXY_TLS_DIR
+            tls_files = set(os.listdir(ns["PROXY_TLS_DIR"]))
+            self.assertIn("gh-proxy-leaf.key", tls_files)
+            self.assertIn("gh-proxy-leaf.crt", tls_files)
+            self.assertIn("gh-proxy-ca-bundle.crt", tls_files)
+            self.assertFalse(any("ca.key" in f for f in tls_files))
+            with open(os.path.join(ns["PROXY_TLS_DIR"], "gh-proxy-ca-bundle.crt"), "r", encoding="utf-8") as f:
+                bundle_txt = f.read()
+            self.assertIn("# mock-system-ca", bundle_txt)
+            self.assertIn("BEGIN CERTIFICATE", bundle_txt)
+
+            # credential-proxy.json includes tlsMitm mapping api.github.com -> github
+            with open(ns["PROXY_CFG_FILE"], "r", encoding="utf-8") as f:
+                proxy_cfg = json.load(f)
+            self.assertEqual(proxy_cfg["tlsMitm"]["hosts"], {"api.github.com": "github"})
+
+            # Managed /usr/local/bin/gh wrapper installed
+            self.assertTrue(os.path.isfile(ns["GH_PROXY_WRAPPER_PATH"]))
+            with open(ns["GH_PROXY_WRAPPER_PATH"], "r", encoding="utf-8") as f:
+                wrapper_txt = f.read()
+            self.assertIn(ns["GH_PROXY_WRAPPER_MARKER"], wrapper_txt)
+            self.assertIn("WSL_BOX_GH_PROXY_URL", wrapper_txt)
+            self.assertIn("SSL_CERT_FILE", wrapper_txt)
+
+            # Clearing github + empty routes cleans up wrapper and TLS artifacts
+            ns["clear_github"](meta)
+            ns["sync_credential_proxy"]({})
+            self.assertFalse(os.path.exists(ns["GH_PROXY_WRAPPER_PATH"]))
+            self.assertFalse(os.path.exists(os.path.join(ns["PROXY_TLS_DIR"], "gh-proxy-leaf.key")))
+            self.assertFalse(os.path.exists(os.path.join(ns["PROXY_TLS_DIR"], "gh-proxy-ca-bundle.crt")))
+
+            # Refuses to overwrite a non-managed /usr/local/bin/gh file
+            os.makedirs(os.path.dirname(ns["GH_PROXY_WRAPPER_PATH"]), exist_ok=True)
+            with open(ns["GH_PROXY_WRAPPER_PATH"], "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho custom-user-gh\n")
+            with self.assertRaises(RuntimeError):
+                ns["sync_gh_proxy_wrapper"](True)
+            # And disabling wrapper leaves the non-managed user file untouched
+            ns["sync_gh_proxy_wrapper"](False)
+            self.assertTrue(os.path.isfile(ns["GH_PROXY_WRAPPER_PATH"]))
 
 
 if __name__ == "__main__":

@@ -474,6 +474,80 @@ try {
         Build-SeedSecretsPayload -ManifestPath $badGhDupManifest -AgentName 'agent'
     } 'duplicate profile name'
 
+    # 3e. Opt-in github.proxyGhCli (requires proxyInject + exportEnv; emits connectMitmHosts)
+    $ghCliProxyManifest = Join-Path $tmpDir 'github-proxy-gh-cli.json'
+    [System.IO.File]::WriteAllText($ghCliProxyManifest, (@{
+        github = @{
+            defaultProfile = 'personal'
+            gitProtocol    = 'ssh'
+            setupGit       = $false
+            proxyInject    = $true
+            proxyGhCli     = $true
+            profiles       = @(
+                @{
+                    name     = 'personal'
+                    owner    = 'Thorup'
+                    hostname = 'github.com'
+                    token    = 'github_pat_cli_personal_111'
+                },
+                @{
+                    name     = 'corp-ghe'
+                    owner    = 'corp'
+                    hostname = 'github.corp.example'
+                    token    = 'github_pat_cli_ghe_222'
+                },
+                @{
+                    name       = 'rest-only'
+                    owner      = 'rest'
+                    hostname   = 'github.com'
+                    proxyGhCli = $false
+                    token      = 'github_pat_rest_only_333'
+                }
+            )
+        }
+    } | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    $ghCliRes = Build-SeedSecretsPayload -ManifestPath $ghCliProxyManifest -AgentName 'agent'
+    $ghCliSvc = $ghCliRes.Payload.services['github']
+    $ghCliRoute = $ghCliRes.Payload.proxyRoutes['github']
+    $ghCliSvcJson = ($ghCliSvc | ConvertTo-Json -Depth 6)
+    Assert-True "Builds github.proxyGhCli payload with connectMitmHosts and per-profile proxyGhCli flags" (
+        $ghCliSvc.proxyGhCli -eq $true -and
+        $ghCliSvc.profiles[0].proxyGhCli -eq $true -and
+        $ghCliSvc.profiles[1].proxyGhCli -eq $true -and
+        $ghCliSvc.profiles[2].proxyGhCli -eq $false -and
+        $ghCliRoute.connectMitmHosts.Count -eq 2 -and
+        ($ghCliRoute.connectMitmHosts -contains 'api.github.com') -and
+        ($ghCliRoute.connectMitmHosts -contains 'github.corp.example') -and
+        $ghCliRoute.tokenProfiles[$ghCliSvc.profiles[0].token].proxyGhCli -eq $true -and
+        $ghCliRoute.tokenProfiles[$ghCliSvc.profiles[2].token].proxyGhCli -eq $false -and
+        $ghCliSvcJson -notmatch 'github_pat_cli_personal_111|github_pat_cli_ghe_222|github_pat_rest_only_333'
+    )
+
+    $badGhCliNoInjectManifest = Join-Path $tmpDir 'github-proxy-gh-no-inject.json'
+    [System.IO.File]::WriteAllText($badGhCliNoInjectManifest, (@{
+        github = @{
+            token       = 'github_pat_secret_no_inject'
+            proxyInject = $false
+            proxyGhCli  = $true
+        }
+    } | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Throws "Rejects github.proxyGhCli=true when proxyInject=false" {
+        Build-SeedSecretsPayload -ManifestPath $badGhCliNoInjectManifest -AgentName 'agent'
+    } "requires 'proxyInject: true'" 'github_pat_secret_no_inject'
+
+    $badGhCliNoExportManifest = Join-Path $tmpDir 'github-proxy-gh-no-export.json'
+    [System.IO.File]::WriteAllText($badGhCliNoExportManifest, (@{
+        github = @{
+            token       = 'github_pat_secret_no_export'
+            proxyInject = $true
+            proxyGhCli  = $true
+            exportEnv   = $false
+        }
+    } | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Throws "Rejects github.proxyGhCli=true when exportEnv=false" {
+        Build-SeedSecretsPayload -ManifestPath $badGhCliNoExportManifest -AgentName 'agent'
+    } "requires 'exportEnv: true'" 'github_pat_secret_no_export'
+
     # 4. kubectl service-account token mode
     $kcTokenManifest = Join-Path $tmpDir 'kc-token.json'
     [System.IO.File]::WriteAllText($kcTokenManifest, (@{

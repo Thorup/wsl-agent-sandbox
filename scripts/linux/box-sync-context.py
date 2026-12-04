@@ -470,6 +470,7 @@ def main():
     user = matched.get("user", "")
     git_proto = matched.get("gitProtocol", "https")
     proxy_url = matched.get("proxyBaseUrl", "")
+    proxy_gh_cli = bool(matched.get("proxyGhCli", False)) and bool(proxy_url)
 
     os.makedirs(os.path.dirname(GH_HOSTS_FILE), mode=0o700, exist_ok=True)
     existing_hosts = ""
@@ -514,16 +515,29 @@ def main():
             lines.append(f"export GITHUB_TOKEN={shlex.quote(token)}")
         else:
             lines.append("unset GITHUB_TOKEN")
-        lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN")
+        if proxy_gh_cli:
+            proxy_origin = proxy_url.rsplit("/github", 1)[0] if proxy_url.endswith("/github") else proxy_url
+            lines.append(f"export WSL_BOX_GH_PROXY_URL={shlex.quote(proxy_origin)}")
+            if hostname != "github.com":
+                lines.append(f"export GH_HOST={shlex.quote(hostname)}")
+                if matched.get("exportEnv", True):
+                    lines.append(f"export GH_ENTERPRISE_TOKEN={shlex.quote(token)}")
+                    lines.append("unset GH_TOKEN")
+                else:
+                    lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN")
+            else:
+                lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN GH_HOST")
+        else:
+            lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN WSL_BOX_GH_PROXY_URL GH_HOST")
     elif matched.get("exportEnv", True):
         if hostname == "github.com":
             lines.append(f"export GH_TOKEN={shlex.quote(token)}")
-            lines.append("unset GH_ENTERPRISE_TOKEN GITHUB_API_URL GITHUB_TOKEN")
+            lines.append("unset GH_ENTERPRISE_TOKEN GITHUB_API_URL GITHUB_TOKEN WSL_BOX_GH_PROXY_URL GH_HOST")
         else:
             lines.append(f"export GH_ENTERPRISE_TOKEN={shlex.quote(token)}")
-            lines.append("unset GH_TOKEN GITHUB_API_URL GITHUB_TOKEN")
+            lines.append("unset GH_TOKEN GITHUB_API_URL GITHUB_TOKEN WSL_BOX_GH_PROXY_URL GH_HOST")
     else:
-        lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_API_URL GITHUB_TOKEN")
+        lines.append("unset GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_API_URL GITHUB_TOKEN WSL_BOX_GH_PROXY_URL GH_HOST")
 
     update_overrides_section("github", lines)
     owner = matched.get("owner") or prof_name
