@@ -809,7 +809,7 @@ class CredentialProxyTests(unittest.TestCase):
 
         client_ssl_ctx = ssl.create_default_context(cafile=ca_crt)
 
-        def mitm_request(raw_http_bytes):
+        def mitm_request(raw_http_bytes, split_at=None):
             with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as raw_sock:
                 raw_sock.sendall(b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n")
                 resp_head = b""
@@ -820,7 +820,11 @@ class CredentialProxyTests(unittest.TestCase):
                     resp_head += chunk
                 self.assertIn(b"200 Connection Established", resp_head)
                 with client_ssl_ctx.wrap_socket(raw_sock, server_hostname="api.github.com") as tls_sock:
-                    tls_sock.sendall(raw_http_bytes)
+                    if split_at:
+                        for part in split_at(raw_http_bytes):
+                            tls_sock.sendall(part)
+                    else:
+                        tls_sock.sendall(raw_http_bytes)
                     chunks = []
                     while True:
                         d = tls_sock.recv(4096)
@@ -842,6 +846,31 @@ class CredentialProxyTests(unittest.TestCase):
             self.assertIn("200 OK", r_ok.splitlines()[0])
             self.assertEqual(received["headers"].get("authorization"), "Bearer real-pat-cli-ok")
             self.assertEqual(received["post_body"], b'{"query":"{}"}')
+
+            # 1b. Multi-record/split-write POST body (>820 bytes) reads full Content-Length without short-read RST
+            received.clear()
+            large_body = b'{"query":"' + (b"x" * 1024) + b'"}'
+            large_req = (
+                b"POST /graphql HTTP/1.1\r\n"
+                b"Host: api.github.com\r\n"
+                b"Authorization: token ph-gh-cli-ok\r\n"
+                + f"Content-Length: {len(large_body)}\r\n\r\n".encode("ascii")
+                + large_body
+            )
+
+            def _split_chunks(data):
+                import time
+                hdr_end = data.index(b"\r\n\r\n") + 4
+                yield data[:hdr_end]
+                time.sleep(0.01)
+                mid = hdr_end + 300
+                yield data[hdr_end:mid]
+                time.sleep(0.01)
+                yield data[mid:]
+
+            r_split = mitm_request(large_req, split_at=_split_chunks)
+            self.assertIn("200 OK", r_split.splitlines()[0])
+            self.assertEqual(received["post_body"], large_body)
 
             # 2. Missing/invalid placeholder rejected with 401
             r_401 = mitm_request(b"GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token wrong-tok\r\n\r\n")
