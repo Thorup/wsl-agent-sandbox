@@ -431,6 +431,19 @@ def verify_placeholder_token(headers, route):
     return ok
 
 
+def read_exact(stream, num_bytes):
+    """Read exactly num_bytes from stream, raising ValueError on premature EOF."""
+    chunks = []
+    remaining = num_bytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise ValueError(f"unexpected EOF reading request body ({num_bytes - remaining} of {num_bytes} bytes)")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def read_chunked_body(rfile, max_bytes=None):
     """Decode an HTTP/1.1 Transfer-Encoding: chunked request body with a strict size cap."""
     limit = MAX_REQUEST_BODY_BYTES if max_bytes is None else max_bytes
@@ -455,9 +468,7 @@ def read_chunked_body(rfile, max_bytes=None):
             break
         if total + chunk_size > limit:
             raise PayloadTooLargeError(f"chunked request body exceeds {limit} bytes")
-        data = rfile.read(chunk_size)
-        if len(data) != chunk_size:
-            raise ValueError("unexpected EOF in chunk body")
+        data = read_exact(rfile, chunk_size)
         chunks.append(data)
         total += chunk_size
         crlf = rfile.readline(65536)
@@ -636,7 +647,12 @@ class CredentialProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error(413, f"credential-proxy: request body exceeds {MAX_REQUEST_BODY_BYTES} bytes")
                 return
             if length > 0:
-                body = self.rfile.read(length)
+                try:
+                    body = read_exact(self.rfile, length)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self.send_error(400, f"credential-proxy: {exc}")
+                    return
 
         headers = {}
         for k, v in self.headers.items():
@@ -822,7 +838,11 @@ class CredentialProxyHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 if length > 0:
-                    body = rfile.read(length)
+                    try:
+                        body = read_exact(rfile, length)
+                    except ValueError as exc:
+                        _send_tls_http_error(wfile, 400, "Bad Request", f"credential-proxy: {exc}")
+                        return
 
             ok, matched_profile = resolve_matched_token_profile(req_headers, route, query_string=req_query)
             if not ok:
